@@ -204,12 +204,6 @@ class MainWindow(QMainWindow):
         self.iscsi_discover_btn.clicked.connect(self._discover_iscsi)
         portal_layout.addWidget(self.iscsi_discover_btn)
 
-        self.iscsi_cleanup_btn = QPushButton("Cleanup iSCSI")
-        self.iscsi_cleanup_btn.setStyleSheet("background-color: #c0392b; color: white;")
-        self.iscsi_cleanup_btn.setToolTip("Logout all sessions, purge node DB, restart iscsid")
-        self.iscsi_cleanup_btn.clicked.connect(self._cleanup_iscsi)
-        portal_layout.addWidget(self.iscsi_cleanup_btn)
-
         discovery_layout.addLayout(portal_layout)
 
         # CHAP Authentication
@@ -225,7 +219,6 @@ class MainWindow(QMainWindow):
         chap_layout.addWidget(QLabel("Password:"))
         self.iscsi_chap_pass = QLineEdit()
         self.iscsi_chap_pass.setPlaceholderText("Auto-generated from target IQN")
-        self.iscsi_chap_pass.setEchoMode(QLineEdit.Password)
         chap_layout.addWidget(self.iscsi_chap_pass)
 
         discovery_layout.addWidget(chap_group)
@@ -254,6 +247,8 @@ class MainWindow(QMainWindow):
             QTableWidget::item { padding: 6px; }
             QTableWidget::item:selected { background-color: #0d7377; }
         """)
+        # Update password field when user clicks/selects a different target row
+        self.iscsi_table.cellClicked.connect(self._on_iscsi_target_selected)
         targets_layout.addWidget(self.iscsi_table)
 
         layout.addWidget(targets_group)
@@ -338,6 +333,11 @@ class MainWindow(QMainWindow):
 
     def _on_iscsi_discovery(self, targets):
         """Handle iSCSI discovery results."""
+        # Pre-calculate CHAP password for each target based on its IQN
+        for target in targets:
+            target.chap_username = "logicube"
+            target.chap_password = caesar_encode(target.iqn, 4)
+
         self.iscsi_targets = targets
         self.iscsi_discover_btn.setEnabled(True)
 
@@ -391,23 +391,35 @@ class MainWindow(QMainWindow):
             actions_layout.addStretch()
             self.iscsi_table.setCellWidget(i, 4, actions_widget)
 
+    def _on_iscsi_target_selected(self, row, column):
+        """Update CHAP password field when user selects a target row."""
+        if 0 <= row < len(self.iscsi_targets):
+            target = self.iscsi_targets[row]
+            # Always recalculate password from the selected target's IQN
+            password = caesar_encode(target.iqn, 4)
+            self.iscsi_chap_pass.setText(password)
+
     def _login_iscsi(self, target: ISCSITarget):
         """Login to an iSCSI target with CHAP credentials.
 
-        If password field is empty, auto-generates the password using
-        Caesar cipher (shift 4) on the target IQN, matching the Logicube server.
+        Password is always freshly calculated from the target IQN.
+        GUI fields allow manual override before login.
         """
-        # Get CHAP credentials from input fields
+        # Get CHAP username from GUI field
         username = self.iscsi_chap_user.text().strip()
-        password = self.iscsi_chap_pass.text().strip()
+        # Get password from GUI field (for manual override)
+        password_override = self.iscsi_chap_pass.text().strip()
 
         if username:
             target.chap_username = username
-            # If password is blank, auto-generate from target IQN using Caesar cipher
-            if not password:
-                password = caesar_encode(target.iqn, 4)
-                self.iscsi_chap_pass.setText(password)
+            # Always recalculate password from target IQN
+            password = caesar_encode(target.iqn, 4)
+            # Use GUI field only if user explicitly entered a custom password
+            if password_override and password_override != password:
+                password = password_override
             target.chap_password = password
+            # Update GUI to show the actual password being used
+            self.iscsi_chap_pass.setText(password)
             self.iscsi_status_label.setText(f"Status: Logging in to {target.iqn} with CHAP...")
         else:
             self.iscsi_status_label.setText(f"Status: Logging in to {target.iqn} (no CHAP)...")
@@ -471,7 +483,14 @@ class MainWindow(QMainWindow):
         if devices:
             text = "<b>Connected iSCSI Devices:</b><br>"
             for dev in devices:
-                text += f"  {dev['block_device']} — {dev['iqn']}<br>"
+                # Try to find portal IP from our targets list
+                portal_ip = ""
+                for t in self.iscsi_targets:
+                    if t.iqn == dev['iqn']:
+                        portal_ip = t.portal_ip
+                        break
+                portal_str = f" @ {portal_ip}" if portal_ip else ""
+                text += f"  {dev['block_device']} — {dev['iqn']}{portal_str}<br>"
             self.iscsi_connected_label.setText(text)
         else:
             self.iscsi_connected_label.setText("No iSCSI devices connected")
@@ -487,9 +506,9 @@ class MainWindow(QMainWindow):
         drive_layout = QVBoxLayout(drive_group)
 
         self.drive_table = QTableWidget()
-        self.drive_table.setColumnCount(6)
+        self.drive_table.setColumnCount(7)
         self.drive_table.setHorizontalHeaderLabels([
-            "Device", "Model", "Size", "Type", "Removable", "Serial"
+            "Device", "Model", "Size", "Type", "Removable", "Serial", "Portal/IP"
         ])
         self.drive_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.drive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -745,12 +764,18 @@ class MainWindow(QMainWindow):
             item_serial = QTableWidgetItem(drive.serial)
             item_serial.setFlags(item_serial.flags() & ~Qt.ItemIsEditable)
 
+            # Portal/IP column: show iSCSI portal IP for iSCSI devices
+            portal_ip = drive.iscsi_portal_ip if drive.iscsi_portal_ip else "—"
+            item_portal = QTableWidgetItem(portal_ip)
+            item_portal.setFlags(item_portal.flags() & ~Qt.ItemIsEditable)
+
             self.drive_table.setItem(i, 0, item_device)
             self.drive_table.setItem(i, 1, item_model)
             self.drive_table.setItem(i, 2, item_size)
             self.drive_table.setItem(i, 3, item_type)
             self.drive_table.setItem(i, 4, item_removable)
             self.drive_table.setItem(i, 5, item_serial)
+            self.drive_table.setItem(i, 6, item_portal)
 
             if "USB" in drive.connection_type:
                 item_type.setForeground(Qt.yellow)

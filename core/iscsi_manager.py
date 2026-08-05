@@ -563,6 +563,7 @@ class ISCSIManager(QThread):
 
     def _configure_chap(self, target: ISCSITarget) -> Tuple[bool, str]:
         """Configure CHAP authentication for a target."""
+        logger.info(f"_configure_chap called for {target.iqn}, password: {target.chap_password}")
         try:
             # Set CHAP username (node.session.auth.username)
             result = subprocess.run(
@@ -583,6 +584,7 @@ class ISCSIManager(QThread):
                 return False, f"Failed to set CHAP username: {result.stderr}"
 
             # Set CHAP password
+            logger.info(f"Setting CHAP password for {target.iqn}: {target.chap_password}")
             result = subprocess.run(
                 ["iscsiadm", "-m", "node", "-T", target.iqn, "-p", target.portal,
                  "--op=update", "--name=node.session.auth.password", f"--value={target.chap_password}"],
