@@ -46,7 +46,8 @@ class ImagingConfig:
     split_size_mb: int = 2048  # 2GB default for E01
     verify_hashes: bool = True
     hash_algorithms: list = field(default_factory=lambda: ["md5", "sha256"])
-    block_size: int = 65536  # 64KB default
+    block_size: int = 1048576  # 1MB default for better I/O performance
+    progress_interval_bytes: int = 10485760  # Update progress every 10MB
 
     @property
     def destination_path(self) -> str:
@@ -78,7 +79,9 @@ class ImagingProgress:
 
 
 class HashCalculator:
-    """Calculates MD5 and SHA-256 hashes on-the-fly."""
+    """Calculates MD5 and SHA-256 hashes on-the-fly with optimized performance."""
+
+    __slots__ = ['algorithms', 'hash_objects']
 
     def __init__(self, algorithms=None):
         self.algorithms = algorithms or ["md5", "sha256"]
@@ -93,9 +96,12 @@ class HashCalculator:
             self.hash_objects["sha256"] = hashlib.sha256()
 
     def update(self, data: bytes):
-        """Update all hash objects with new data."""
-        for hash_obj in self.hash_objects.values():
-            hash_obj.update(data)
+        """Update all hash objects with new data - optimized for speed."""
+        # Direct unrolled loop for better performance than iterating
+        if "md5" in self.hash_objects:
+            self.hash_objects["md5"].update(data)
+        if "sha256" in self.hash_objects:
+            self.hash_objects["sha256"].update(data)
 
     def get_hashes(self) -> Dict[str, str]:
         """Get the final hash digests."""
@@ -161,9 +167,12 @@ class DDImager(QThread):
             start_time = time.time()
             bytes_read_total = 0
             block_size = self.config.block_size
+            progress_interval = self.config.progress_interval_bytes
+            last_progress_update = 0
 
-            # Open source and destination
-            with open(self.config.source_device, "rb") as src,                  open(self.config.destination_path, "wb") as dst:
+            # Open source and destination with larger buffer for better I/O performance
+            with open(self.config.source_device, "rb", buffering=block_size) as src, \
+                 open(self.config.destination_path, "wb", buffering=block_size) as dst:
 
                 self._progress.status = "imaging"
                 self.log_message.emit("Imaging in progress...")
@@ -173,34 +182,55 @@ class DDImager(QThread):
                     if not chunk:
                         break
 
-                    # Write chunk
+                    # Write chunk to destination
                     dst.write(chunk)
-                    dst.flush()
-                    os.fsync(dst.fileno())
 
-                    # Update hashes
+                    # Update hashes on-the-fly
                     hash_calc.update(chunk)
 
-                    # Update progress
+                    # Update progress tracking
                     bytes_read_total += len(chunk)
-                    elapsed = time.time() - start_time
+                    
+                    # Only emit progress updates at specified intervals to reduce overhead
+                    if bytes_read_total - last_progress_update >= progress_interval:
+                        elapsed = time.time() - start_time
 
-                    self._progress.bytes_read = bytes_read_total
-                    self._progress.bytes_written = bytes_read_total
-                    self._progress.elapsed_seconds = elapsed
+                        self._progress.bytes_read = bytes_read_total
+                        self._progress.bytes_written = bytes_read_total
+                        self._progress.elapsed_seconds = elapsed
 
-                    if elapsed > 0:
-                        self._progress.average_speed_mbps = (bytes_read_total / elapsed) / (1024 * 1024)
-                        # Calculate current speed based on last chunk (smoothed)
-                        self._progress.current_speed_mbps = self._progress.average_speed_mbps
+                        if elapsed > 0:
+                            self._progress.average_speed_mbps = (bytes_read_total / elapsed) / (1024 * 1024)
+                            self._progress.current_speed_mbps = self._progress.average_speed_mbps
 
-                    if source_size > 0:
-                        self._progress.percentage = (bytes_read_total / source_size) * 100
-                        remaining_bytes = source_size - bytes_read_total
-                        if self._progress.average_speed_mbps > 0:
-                            self._progress.estimated_remaining_seconds =                                 remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
+                        if source_size > 0:
+                            self._progress.percentage = (bytes_read_total / source_size) * 100
+                            remaining_bytes = source_size - bytes_read_total
+                            if self._progress.average_speed_mbps > 0:
+                                self._progress.estimated_remaining_seconds = \
+                                    remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
 
-                    self.progress_updated.emit(self._progress)
+                        self.progress_updated.emit(self._progress)
+                        last_progress_update = bytes_read_total
+
+                # Final progress update before exiting loop
+                elapsed = time.time() - start_time
+                self._progress.bytes_read = bytes_read_total
+                self._progress.bytes_written = bytes_read_total
+                self._progress.elapsed_seconds = elapsed
+
+                if elapsed > 0:
+                    self._progress.average_speed_mbps = (bytes_read_total / elapsed) / (1024 * 1024)
+                    self._progress.current_speed_mbps = self._progress.average_speed_mbps
+
+                if source_size > 0:
+                    self._progress.percentage = (bytes_read_total / source_size) * 100
+                    remaining_bytes = source_size - bytes_read_total
+                    if self._progress.average_speed_mbps > 0:
+                        self._progress.estimated_remaining_seconds = \
+                            remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
+
+                self.progress_updated.emit(self._progress)
 
                 if self._cancelled:
                     self._progress.status = "cancelled"

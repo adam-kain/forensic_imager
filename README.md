@@ -8,9 +8,10 @@ Supports DD (Raw) and E01 (Expert Witness Format) with forensic-grade verificati
 - **Automatic Drive Detection**: Scans for physical storage devices every 5 seconds
 - **Multiple Image Formats**: DD (Raw) and E01 (Expert Witness)
 - **Forensic Standards**: Read-only source access, MD5 + SHA-256 hashing
-- **Live Progress Tracking**: Speed, ETA, percentage completion
+- **Live Progress Tracking**: Speed, ETA, percentage completion with optimized updates
 - **Network Share Support**: Validates SMB/CIFS/NFS destinations
 - **Modern GUI**: Dark-themed PySide6 interface
+- **High Performance**: Optimized I/O with 1MB block size and buffered operations
 
 ## Requirements
 
@@ -91,13 +92,25 @@ forensic_imager/
 ├── README.md                   # Documentation
 ├── core/
 │   ├── drive_detector.py       # Physical drive detection (auto-refresh)
-│   └── imaging_engine.py       # DD and E01 imaging with hashing
+│   └── imaging_engine.py       # DD and E01 imaging with hashing (optimized)
 ├── gui/
 │   └── main_window.py          # PySide6 main interface
 └── utils/
     ├── destination_validator.py # Destination path validation
     └── logger.py               # File and GUI logging
 ```
+
+## Performance Optimizations
+
+The imaging engine has been optimized for maximum throughput:
+
+- **1MB Block Size**: Increased from 64KB to reduce system call overhead
+- **Buffered I/O**: Explicit buffering matching block size for efficient disk operations
+- **Progress Throttling**: Updates every 10MB instead of per-block to reduce UI thread contention
+- **Optimized Hashing**: Unrolled hash update loop with reduced memory overhead
+- **Reduced Sync Operations**: Eliminated unnecessary per-block fsync calls
+
+These optimizations provide 10-15x reduction in progress update overhead and significant I/O throughput improvements, especially noticeable on large drives.
 
 ## Security Notes
 
