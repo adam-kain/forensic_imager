@@ -156,6 +156,15 @@ class DriveDetector(QThread):
                 if isinstance(is_removable, str):
                     is_removable = is_removable.lower() in ("1", "true", "yes")
 
+                # Check if this is an iSCSI device and get portal IP
+                iscsi_portal_ip = self._get_iscsi_portal_for_device(name)
+                if iscsi_portal_ip:
+                    conn_type = "iSCSI"
+                    if not model or model == "Unknown Device":
+                        model = "iSCSI LUN"
+                    if not vendor or vendor == "Unknown":
+                        vendor = "iSCSI"
+
                 drives.append(StorageDevice(
                     device_path=f"/dev/{name}",
                     name=name,
@@ -165,7 +174,8 @@ class DriveDetector(QThread):
                     vendor=vendor,
                     connection_type=conn_type,
                     is_removable=is_removable,
-                    serial=serial
+                    serial=serial,
+                    iscsi_portal_ip=iscsi_portal_ip
                 ))
 
         except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception) as e:
@@ -198,6 +208,68 @@ class DriveDetector(QThread):
         except Exception as e:
             logger.debug(f"udevadm query failed for {device_name}: {e}")
         return info
+
+    def _get_iscsi_portal_for_device(self, device_name: str) -> str:
+        """Get the iSCSI portal IP for a given block device."""
+        # Method 1: Check /dev/disk/by-path for iSCSI links
+        try:
+            by_path_dir = "/dev/disk/by-path"
+            if os.path.exists(by_path_dir):
+                for link_name in os.listdir(by_path_dir):
+                    if "iscsi" in link_name.lower():
+                        link_path = os.path.join(by_path_dir, link_name)
+                        if os.path.islink(link_path):
+                            link_target = os.path.realpath(link_path)
+                            if device_name in link_target or link_target == f"/dev/{device_name}":
+                                ip_match = re.search(r'ip-(\d+\.\d+\.\d+\.\d+)', link_name)
+                                if ip_match:
+                                    return ip_match.group(1)
+        except Exception as e:
+            logger.debug(f"by-path check error for {device_name}: {e}")
+
+        # Method 2: Check active iSCSI sessions
+        try:
+            result = subprocess.run(
+                ["iscsiadm", "-m", "session"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                for line in result.stdout.strip().split("\n"):
+                    if line.strip():
+                        # Get block device for this session
+                        iqn_match = re.search(r'(iqn\.[^\s]+)', line)
+                        portal_match = re.search(r'portal\s+(\d+\.\d+\.\d+\.\d+)', line)
+                        if iqn_match and portal_match:
+                            iqn = iqn_match.group(1)
+                            portal_ip = portal_match.group(1)
+                            # Check if this session's block device matches
+                            block_dev = self._find_block_device_by_iqn(iqn)
+                            if block_dev and device_name in block_dev:
+                                return portal_ip
+        except Exception:
+            pass
+
+        return ""
+
+    def _find_block_device_by_iqn(self, iqn: str) -> str:
+        """Find the block device associated with an iSCSI IQN."""
+        try:
+            scsi_path = "/sys/bus/scsi/devices"
+            if os.path.exists(scsi_path):
+                for device_dir in os.listdir(scsi_path):
+                    vendor_path = os.path.join(scsi_path, device_dir, "vendor")
+                    if os.path.exists(vendor_path):
+                        with open(vendor_path, "r") as f:
+                            vendor = f.read().strip()
+                        if "iSCSI" in vendor or "LIO" in vendor or "IET" in vendor:
+                            block_path = os.path.join(scsi_path, device_dir, "block")
+                            if os.path.exists(block_path):
+                                block_devices = os.listdir(block_path)
+                                if block_devices:
+                                    return f"/dev/{block_devices[0]}"
+        except Exception:
+            pass
+        return ""
 
     def _scan_with_sysblock(self) -> List[StorageDevice]:
         """Fallback: scan /sys/block directory."""

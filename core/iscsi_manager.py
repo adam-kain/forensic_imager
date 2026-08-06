@@ -698,14 +698,19 @@ class ISCSIManager(QThread):
                 for line in result.stdout.strip().split("\n"):
                     if line.strip():
                         # Parse session info
-                        parts = line.strip().split()
-                        if len(parts) >= 4:
-                            iqn = parts[3] if len(parts) > 3 else ""
+                        # Format: tcp: [1] iqn.2024-01.com.vendor:disk1 (non-flash) portal 192.168.1.100:3260
+                        iqn_match = re.search(r'(iqn\.[^\s]+)', line)
+                        portal_match = re.search(r'portal\s+(\d+\.\d+\.\d+\.\d+)', line)
+                        
+                        if iqn_match:
+                            iqn = iqn_match.group(1)
+                            portal_ip = portal_match.group(1) if portal_match else ""
                             block_dev = self._find_block_device(iqn)
                             if block_dev:
                                 devices.append({
                                     "iqn": iqn,
                                     "block_device": block_dev,
+                                    "portal_ip": portal_ip,
                                     "type": "iSCSI"
                                 })
         except Exception as e:
