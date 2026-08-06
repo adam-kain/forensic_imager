@@ -616,15 +616,46 @@ class ISCSIManager(QThread):
             return False, "iscsiadm not found."
 
         try:
+            # First, try to find the active session for this target
             result = subprocess.run(
-                ["iscsiadm", "-m", "node", "-T", target.iqn, "-p", target.portal, "--logout"],
-                capture_output=True, text=True, timeout=30
+                ["iscsiadm", "-m", "session"],
+                capture_output=True, text=True, timeout=10
             )
+            
+            if result.returncode != 0 or not result.stdout.strip():
+                return False, "No active iSCSI sessions found."
+            
+            session_id = None
+            for line in result.stdout.strip().split("\n"):
+                if target.iqn in line:
+                    # Parse session ID from line: "tcp: [1] <iqn> ..."
+                    import re
+                    sid_match = re.search(r'\[(\d+)\]', line)
+                    if sid_match:
+                        session_id = sid_match.group(1)
+                        break
+            
+            if session_id:
+                # Logout using session ID (more reliable)
+                result = subprocess.run(
+                    ["iscsiadm", "-m", "session", "-r", session_id, "--logout"],
+                    capture_output=True, text=True, timeout=30
+                )
+            else:
+                # Fallback: try portal-based logout
+                portal = target.portal if target.portal else f"{target.portal_ip}:3260" if target.portal_ip else ""
+                if not portal:
+                    return False, "Cannot determine portal for logout."
+                
+                result = subprocess.run(
+                    ["iscsiadm", "-m", "node", "-T", target.iqn, "-p", portal, "--logout"],
+                    capture_output=True, text=True, timeout=30
+                )
 
             if result.returncode == 0:
                 return True, "Logged out successfully"
             else:
-                return False, f"Logout failed: {result.stderr}"
+                return False, f"Logout failed: {result.stderr or result.stdout}"
 
         except subprocess.TimeoutExpired:
             return False, "Logout timeout"
