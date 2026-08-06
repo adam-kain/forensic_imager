@@ -398,6 +398,8 @@ class MainWindow(QMainWindow):
             # Always recalculate password from the selected target's IQN
             password = caesar_encode(target.iqn, 4)
             self.iscsi_chap_pass.setText(password)
+            # Also update the target object's password attribute
+            target.chap_password = password
 
     def _login_iscsi(self, target: ISCSITarget):
         """Login to an iSCSI target with CHAP credentials.
