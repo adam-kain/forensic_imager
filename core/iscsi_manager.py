@@ -292,14 +292,8 @@ class ISCSIManager(QThread):
         try:
             import socket
             import struct
-            import fcntl
 
-            # Get all network interfaces using ioctl
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            max_bytes = 4096
-            names = bytearray(max_bytes)
-            names_addr, _ = (names := bytearray(max_bytes), None)[0] or (0, 0)
-            # Use a simpler approach: parse /proc/net/dev or use ip command
+            # Parse local network interfaces via "ip" command
             result = subprocess.run(
                 ["ip", "-4", "-o", "addr", "show"],
                 capture_output=True, text=True, timeout=5
@@ -345,9 +339,10 @@ class ISCSIManager(QThread):
                             if subnet not in subnets:
                                 subnets.append(subnet)
         except Exception as e:
-            logger.debug(f"Could not get local subnets: {e}")
-            # Ultimate fallback: try common subnets
-            subnets = ["192.168.1.0/24", "10.0.0.0/24", "172.16.0.0/24"]
+            logger.warning(f"Could not determine local subnets: {e}")
+
+        if not subnets:
+            logger.warning("No local subnets found for iSCSI discovery")
 
         return subnets
 
