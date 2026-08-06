@@ -853,9 +853,11 @@ class MainWindow(QMainWindow):
             # Find the corresponding target in iscsi_manager and logout
             # We need to construct a temporary ISCSITarget for logout
             from core.iscsi_manager import ISCSITarget
+            portal_ip = drive.iscsi_portal_ip or ""
             temp_target = ISCSITarget(
                 iqn=drive.iscsi_iqn,
-                portal_ip=drive.iscsi_portal_ip or "",
+                portal=f"{portal_ip}:3260",  # Full portal with port
+                portal_ip=portal_ip,
                 portal_port=3260,
                 block_device=drive.device_path
             )
