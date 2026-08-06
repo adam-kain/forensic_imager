@@ -16,10 +16,11 @@ from PySide6.QtWidgets import (
     QProgressBar, QGroupBox, QRadioButton, QButtonGroup,
     QCheckBox, QFileDialog, QMessageBox, QTextEdit,
     QSplitter, QTabWidget, QFrame, QSizePolicy, QDoubleSpinBox,
-    QDialog, QDialogButtonBox, QFormLayout, QStackedWidget
+    QDialog, QDialogButtonBox, QFormLayout, QStackedWidget,
+    QMenu
 )
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QFont, QIcon, QAction
 
 from core.drive_detector import DriveDetector, StorageDevice
 from core.imaging_engine import (
@@ -518,6 +519,9 @@ class MainWindow(QMainWindow):
             QTableWidget::item:selected { background-color: #0d7377; }
         """)
         self.drive_table.itemSelectionChanged.connect(self._on_drive_selected)
+        # Enable context menu for iSCSI logout
+        self.drive_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.drive_table.customContextMenuRequested.connect(self._show_drive_context_menu)
         drive_layout.addWidget(self.drive_table)
 
         refresh_layout = QHBoxLayout()
@@ -803,6 +807,62 @@ class MainWindow(QMainWindow):
                 f"Selected: {self.selected_drive.device_path} | "
                 f"{self.selected_drive.model} | {self.selected_drive.size_human}"
             )
+
+    def _show_drive_context_menu(self, pos):
+        """Show context menu for drive table with iSCSI logout option."""
+        row = self.drive_table.rowAt(pos.y())
+        if row < 0 or row >= len(self.current_drives):
+            return
+
+        drive = self.current_drives[row]
+        
+        # Only show context menu for iSCSI devices
+        if drive.connection_type != "iSCSI" or not drive.iscsi_iqn:
+            return
+
+        context_menu = QMenu(self)
+        
+        # Add logout action
+        logout_action = QAction("Logout iSCSI Session", self)
+        logout_action.triggered.connect(lambda checked: self._logout_iscsi_from_drive(drive))
+        context_menu.addAction(logout_action)
+        
+        # Show menu at cursor position
+        context_menu.exec_(self.drive_table.viewport().mapToGlobal(pos))
+
+    def _logout_iscsi_from_drive(self, drive):
+        """Logout an iSCSI session from a drive in the New Job tab."""
+        if not drive.iscsi_iqn:
+            QMessageBox.warning(
+                self, "Logout Failed",
+                "Cannot logout: IQN information not available."
+            )
+            return
+
+        reply = QMessageBox.question(
+            self, "Confirm Logout",
+            f"Are you sure you want to logout from iSCSI target:\n\n"
+            f"IQN: {drive.iscsi_iqn}\n"
+            f"Device: {drive.device_path}\n"
+            f"Portal: {drive.iscsi_portal_ip or 'Unknown'}\n\n"
+            "This will disconnect the iSCSI session.",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            # Find the corresponding target in iscsi_manager and logout
+            # We need to construct a temporary ISCSITarget for logout
+            from core.iscsi_manager import ISCSITarget
+            portal_ip = drive.iscsi_portal_ip or ""
+            temp_target = ISCSITarget(
+                iqn=drive.iscsi_iqn,
+                portal=f"{portal_ip}:3260",  # Full portal with port
+                portal_ip=portal_ip,
+                portal_port=3260,
+                block_device=drive.device_path
+            )
+            self.iscsi_manager.logout(temp_target)
+            self.statusBar().showMessage(f"Logging out iSCSI session: {drive.iscsi_iqn}")
 
     def _on_format_changed(self, index):
         """Show/hide E01-specific options."""

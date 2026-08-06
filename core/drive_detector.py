@@ -30,6 +30,7 @@ class StorageDevice:
     is_read_only: bool = False
     serial: str = ""
     iscsi_portal_ip: str = ""  # iSCSI portal IP if connected via iSCSI
+    iscsi_iqn: str = ""        # iSCSI IQN if connected via iSCSI
 
     def __str__(self):
         return f"{self.device_path} ({self.model}, {self.size_human}, {self.connection_type})"
@@ -158,6 +159,7 @@ class DriveDetector(QThread):
 
                 # Check if this is an iSCSI device and get portal IP
                 iscsi_portal_ip = self._get_iscsi_portal_for_device(name)
+                iscsi_iqn = self._get_iscsi_iqn_for_device(name)
                 if iscsi_portal_ip:
                     conn_type = "iSCSI"
                     if not model or model == "Unknown Device":
@@ -175,7 +177,8 @@ class DriveDetector(QThread):
                     connection_type=conn_type,
                     is_removable=is_removable,
                     serial=serial,
-                    iscsi_portal_ip=iscsi_portal_ip
+                    iscsi_portal_ip=iscsi_portal_ip,
+                    iscsi_iqn=iscsi_iqn
                 ))
 
         except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception) as e:
@@ -246,6 +249,47 @@ class DriveDetector(QThread):
                             block_dev = self._find_block_device_by_iqn(iqn)
                             if block_dev and device_name in block_dev:
                                 return portal_ip
+        except Exception:
+            pass
+
+        return ""
+
+    def _get_iscsi_iqn_for_device(self, device_name: str) -> str:
+        """Get the iSCSI IQN for a given block device."""
+        # Method 1: Check /dev/disk/by-path for iSCSI links
+        try:
+            by_path_dir = "/dev/disk/by-path"
+            if os.path.exists(by_path_dir):
+                for link_name in os.listdir(by_path_dir):
+                    if "iscsi" in link_name.lower():
+                        link_path = os.path.join(by_path_dir, link_name)
+                        if os.path.islink(link_path):
+                            link_target = os.path.realpath(link_path)
+                            if device_name in link_target or link_target == f"/dev/{device_name}":
+                                # Extract IQN from link name (format: ip-<IP>:<port>-iscsi-<IQN>-lun-<LUN>)
+                                iqn_match = re.search(r'iscsi-((?:iqn\.[^\s-]+|[^\s-]+))', link_name)
+                                if iqn_match:
+                                    return iqn_match.group(1)
+        except Exception as e:
+            logger.debug(f"by-path IQN check error for {device_name}: {e}")
+
+        # Method 2: Check active iSCSI sessions
+        try:
+            result = subprocess.run(
+                ["iscsiadm", "-m", "session"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                for line in result.stdout.strip().split("\n"):
+                    if line.strip():
+                        iqn_match = re.search(r'(iqn\.[^\s]+)', line)
+                        portal_match = re.search(r'portal\s+(\d+\.\d+\.\d+\.\d+)', line)
+                        if iqn_match and portal_match:
+                            iqn = iqn_match.group(1)
+                            portal_ip = portal_match.group(1)
+                            block_dev = self._find_block_device_by_iqn(iqn)
+                            if block_dev and device_name in block_dev:
+                                return iqn
         except Exception:
             pass
 
@@ -391,7 +435,8 @@ class DriveDetector(QThread):
                     vendor=vendor,
                     connection_type=conn_type,
                     is_removable=is_removable,
-                    iscsi_portal_ip=iscsi_portal
+                    iscsi_portal_ip=iscsi_portal,
+                    iscsi_iqn=iscsi_iqn
                 ))
 
             except Exception as e:
