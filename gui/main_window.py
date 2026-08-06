@@ -884,7 +884,6 @@ class MainWindow(QMainWindow):
                 iqn=drive.iscsi_iqn,
                 portal=f"{portal_ip}:3260" if portal_ip else "",
                 portal_ip=portal_ip,
-                portal_port=3260,
                 block_device=drive.device_path
             )
             self.iscsi_manager.logout(temp_target)
