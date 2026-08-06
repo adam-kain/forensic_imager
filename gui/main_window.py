@@ -854,9 +854,35 @@ class MainWindow(QMainWindow):
             # We need to construct a temporary ISCSITarget for logout
             from core.iscsi_manager import ISCSITarget
             portal_ip = drive.iscsi_portal_ip or ""
+            
+            # Try to find the actual portal from active sessions if portal_ip is missing
+            if not portal_ip:
+                import subprocess
+                try:
+                    result = subprocess.run(
+                        ["iscsiadm", "-m", "session"],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    if result.returncode == 0:
+                        for line in result.stdout.strip().split("\n"):
+                            if drive.iscsi_iqn in line:
+                                # Parse portal from session line: tcp: [192.168.1.100:3260] ...
+                                import re
+                                portal_match = re.search(r'\[([\d\.]+):(\d+)\]', line)
+                                if portal_match:
+                                    portal_ip = portal_match.group(1)
+                                    break
+                except Exception:
+                    pass
+            
+            # If still no portal, try to get it from the device path symlink
+            if not portal_ip and drive.device_path:
+                device_name = drive.device_path.replace("/dev/", "")
+                portal_ip = self.drive_detector._get_iscsi_portal_for_device(device_name)
+            
             temp_target = ISCSITarget(
                 iqn=drive.iscsi_iqn,
-                portal=f"{portal_ip}:3260",  # Full portal with port
+                portal=f"{portal_ip}:3260" if portal_ip else "",
                 portal_ip=portal_ip,
                 portal_port=3260,
                 block_device=drive.device_path
