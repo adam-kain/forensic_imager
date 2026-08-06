@@ -5,31 +5,34 @@ Handles the actual bitstream imaging process for DD and E01 formats.
 Includes hashing, progress tracking, and forensic verification.
 """
 
+import hashlib
+import logging
 import os
 import re
-import sys
-import hashlib
 import subprocess
-import threading
-import logging
 import time
-from pathlib import Path
-from datetime import datetime, timedelta
 from dataclasses import dataclass, field
-from typing import Optional, Callable, Dict, Any
+from datetime import datetime, timedelta
 from enum import Enum, auto
+from pathlib import Path
+from typing import Callable, Dict, Any, Optional
 
 from PySide6.QtCore import QThread, Signal, QObject
+
+from utils.logger import ActivityLogWriter, log_imaging_complete, log_imaging_error, log_imaging_cancelled, write_activity_log_to_destination
+from core.drive_detector import DriveDetector
 
 logger = logging.getLogger(__name__)
 
 
 class ImageFormat(Enum):
+    """Supported forensic image formats."""
     DD = "DD (Raw)"
     E01 = "E01 (Expert Witness)"
 
 
 class CompressionLevel(Enum):
+    """E01 compression levels."""
     NONE = "none"
     FAST = "fast"
     BEST = "best"
@@ -130,7 +133,6 @@ class DDImager(QThread):
         self.log_message.emit(f"Starting DD imaging of {self.config.source_device}")
 
         # Initialize real-time activity log writer BEFORE try block
-        from utils.logger import ActivityLogWriter
         self.activity_log = ActivityLogWriter(self.config)
 
         try:
@@ -198,14 +200,15 @@ class DDImager(QThread):
                         self._progress.percentage = (bytes_read_total / source_size) * 100
                         remaining_bytes = source_size - bytes_read_total
                         if self._progress.average_speed_mbps > 0:
-                            self._progress.estimated_remaining_seconds =                                 remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
+                            self._progress.estimated_remaining_seconds = (
+                                remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
+                            )
 
                     self.progress_updated.emit(self._progress)
 
                 if self._cancelled:
                     self._progress.status = "cancelled"
                     self.log_message.emit("Imaging cancelled by user.")
-                    from utils.logger import log_imaging_cancelled
                     log_imaging_cancelled(self._progress, self.config)
                     # Clean up partial file
                     try:
@@ -228,7 +231,6 @@ class DDImager(QThread):
             self._save_hash_file(hashes)
 
             # Log detailed completion
-            from utils.logger import log_imaging_complete, write_activity_log_to_destination
             command_str = f"dd if={self.config.source_device} of={self.config.destination_path} bs={self.config.block_size}"
             log_imaging_complete(self._progress, self.config, command_str)
 
@@ -243,7 +245,6 @@ class DDImager(QThread):
 
         except Exception as e:
             error_msg = str(e)
-            from utils.logger import log_imaging_error
             command_str = f"dd if={self.config.source_device} of={self.config.destination_path} bs={self.config.block_size}"
             log_imaging_error(self._progress, self.config, command_str)
 
@@ -342,7 +343,6 @@ class E01Imager(QThread):
             os.makedirs(self.config.destination_dir, exist_ok=True)
 
             # Initialize real-time activity log writer
-            from utils.logger import ActivityLogWriter
             self.activity_log = ActivityLogWriter(self.config)
 
             # Build ewfacquire command
@@ -385,7 +385,6 @@ class E01Imager(QThread):
             if self._cancelled:
                 self._progress.status = "cancelled"
                 self.log_message.emit("Imaging cancelled by user.")
-                from utils.logger import log_imaging_cancelled
                 log_imaging_cancelled(self._progress, self.config)
                 self.progress_updated.emit(self._progress)
                 return
@@ -407,7 +406,6 @@ class E01Imager(QThread):
             self._progress.percentage = 100.0
 
             # Log detailed completion
-            from utils.logger import log_imaging_complete, write_activity_log_to_destination
             command_str = ' '.join(self._build_command())
             log_imaging_complete(self._progress, self.config, command_str)
 
@@ -424,10 +422,9 @@ class E01Imager(QThread):
 
         except Exception as e:
             error_msg = str(e)
-            from utils.logger import log_imaging_error
             try:
                 command_str = ' '.join(self._build_command())
-            except:
+            except Exception:
                 command_str = "ewfacquire (command build failed)"
             log_imaging_error(self._progress, self.config, command_str)
 
