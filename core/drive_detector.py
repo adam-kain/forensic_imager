@@ -254,84 +254,45 @@ class DriveDetector(QThread):
                 iscsi_iqn = ""
                 iscsi_portal = ""
 
-                # Method 1: Check /sys/block/<name>/device symlink for iSCSI markers
+                # Check /dev/disk/by-path for iSCSI links
                 try:
-                    scsi_device_link = os.path.join(sys_block, name, "device")
-                    if os.path.exists(scsi_device_link) and os.path.islink(scsi_device_link):
-                        real_path = os.path.realpath(scsi_device_link)
-                        logger.info(f"Device {name} device path: {real_path}")
-                        if "iscsi" in real_path.lower() or "ip-" in real_path:
-                            is_iscsi = True
-                            path_parts = real_path.split("/")
-                            for part in path_parts:
-                                if part.startswith("iqn."):
-                                    iscsi_iqn = part
-                                elif part.startswith("ip-"):
-                                    ip_match = re.search(r'ip-(\d+\.\d+\.\d+\.\d+)', part)
-                                    if ip_match:
-                                        iscsi_portal = ip_match.group(1)
+                    by_path_dir = "/dev/disk/by-path"
+                    if os.path.exists(by_path_dir):
+                        for link_name in os.listdir(by_path_dir):
+                            if "iscsi" in link_name.lower():
+                                link_path = os.path.join(by_path_dir, link_name)
+                                if os.path.islink(link_path):
+                                    link_target = os.path.realpath(link_path)
+                                    if name in link_target or link_target == device_path:
+                                        is_iscsi = True
+                                        ip_match = re.search(r'ip-(\d+\.\d+\.\d+\.\d+)', link_name)
+                                        if ip_match:
+                                            iscsi_portal = ip_match.group(1)
+                                        iqn_match = re.search(r'(iqn\.[^-]+)', link_name)
+                                        if iqn_match:
+                                            iscsi_iqn = iqn_match.group(1)
+                                        break
                 except Exception as e:
-                    logger.debug(f"Method 1 error for {name}: {e}")
+                    logger.debug(f"by-path check error for {name}: {e}")
 
-                # Method 2: Check /dev/disk/by-path for iSCSI links
+                # Fallback: Check /sys/block/<name>/device symlink
                 if not is_iscsi:
                     try:
-                        by_path_dir = "/dev/disk/by-path"
-                        if os.path.exists(by_path_dir):
-                            logger.info(f"Checking by-path for {name}")
-                            for link_name in os.listdir(by_path_dir):
-                                if "iscsi" in link_name.lower():
-                                    link_path = os.path.join(by_path_dir, link_name)
-                                    if os.path.islink(link_path):
-                                        link_target = os.path.realpath(link_path)
-                                        logger.info(f"by-path: {link_name} -> {link_target}")
-                                        if link_target == device_path or name in link_target:
-                                            is_iscsi = True
-                                            ip_match = re.search(r'ip-(\d+\.\d+\.\d+\.\d+)', link_name)
-                                            if ip_match:
-                                                iscsi_portal = ip_match.group(1)
-                                            iqn_match = re.search(r'(iqn\.[^-]+)', link_name)
-                                            if iqn_match and not iscsi_iqn:
-                                                iscsi_iqn = iqn_match.group(1)
-                                            break
+                        scsi_device_link = os.path.join(sys_block, name, "device")
+                        if os.path.exists(scsi_device_link) and os.path.islink(scsi_device_link):
+                            real_path = os.path.realpath(scsi_device_link)
+                            if "iscsi" in real_path.lower():
+                                is_iscsi = True
+                                path_parts = real_path.split("/")
+                                for part in path_parts:
+                                    if part.startswith("iqn."):
+                                        iscsi_iqn = part
+                                    elif part.startswith("ip-"):
+                                        ip_match = re.search(r'ip-(\d+\.\d+\.\d+\.\d+)', part)
+                                        if ip_match:
+                                            iscsi_portal = ip_match.group(1)
                     except Exception as e:
-                        logger.debug(f"Method 2 error for {name}: {e}")
-
-                # Method 3: Check /sys/class/iscsi_session for portal info
-                if not is_iscsi:
-                    try:
-                        iscsi_session_dir = "/sys/class/iscsi_session"
-                        if os.path.exists(iscsi_session_dir):
-                            logger.info(f"Checking iscsi_session for {name}")
-                            for session in os.listdir(iscsi_session_dir):
-                                session_path = os.path.join(iscsi_session_dir, session)
-                                targetname_file = os.path.join(session_path, "targetname")
-                                if os.path.exists(targetname_file):
-                                    with open(targetname_file, "r") as f:
-                                        session_iqn = f.read().strip()
-                                    device_dir = os.path.join(session_path, "device")
-                                    if os.path.exists(device_dir):
-                                        for subdir in os.listdir(device_dir):
-                                            subdir_path = os.path.join(device_dir, subdir)
-                                            if os.path.islink(subdir_path):
-                                                subdir_target = os.path.realpath(subdir_path)
-                                                if name in subdir_target:
-                                                    is_iscsi = True
-                                                    if not iscsi_iqn:
-                                                        iscsi_iqn = session_iqn
-                                                    conn_dir = os.path.join(session_path, "..", "..", "iscsi_connection")
-                                                    if os.path.exists(conn_dir):
-                                                        for conn in os.listdir(conn_dir):
-                                                            addr_file = os.path.join(conn_dir, conn, "address")
-                                                            if os.path.exists(addr_file):
-                                                                with open(addr_file, "r") as f:
-                                                                    iscsi_portal = f.read().strip()
-                                                                    break
-                    except Exception as e:
-                        logger.debug(f"Method 3 error for {name}: {e}")
-
-                if is_iscsi:
-                    logger.info(f"iSCSI detected for {name}: IQN={iscsi_iqn}, Portal={iscsi_portal}")
+                        logger.debug(f"sysfs check error for {name}: {e}")
 
                 # Determine connection type
                 if is_iscsi:
