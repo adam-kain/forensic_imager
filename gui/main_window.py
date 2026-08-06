@@ -483,12 +483,8 @@ class MainWindow(QMainWindow):
         if devices:
             text = "<b>Connected iSCSI Devices:</b><br>"
             for dev in devices:
-                # Try to find portal IP from our targets list
-                portal_ip = ""
-                for t in self.iscsi_targets:
-                    if t.iqn == dev['iqn']:
-                        portal_ip = t.portal_ip
-                        break
+                # Portal IP is now directly available from the device dict
+                portal_ip = dev.get('portal_ip', '')
                 portal_str = f" @ {portal_ip}" if portal_ip else ""
                 text += f"  {dev['block_device']} — {dev['iqn']}{portal_str}<br>"
             self.iscsi_connected_label.setText(text)
