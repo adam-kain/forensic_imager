@@ -11,18 +11,57 @@ import os
 import re
 import subprocess
 import time
+import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from enum import Enum, auto
+from datetime import datetime
+from enum import Enum
 from pathlib import Path
-from typing import Callable, Dict, Any, Optional
+from typing import Dict, Optional
 
-from PySide6.QtCore import QThread, Signal, QObject
-
+from utils.events import Event
 from utils.logger import ActivityLogWriter, log_imaging_complete, log_imaging_error, log_imaging_cancelled, write_activity_log_to_destination
-from core.drive_detector import DriveDetector
+from utils.common import bytes_to_human
 
 logger = logging.getLogger(__name__)
+
+# How often (in seconds) progress is pushed to the web event bridge.
+# Emitting an event for every 64KB chunk would mean millions of deliveries on
+# a large drive (e.g. ~16M emits for a 1TB source at 64KB blocks), which adds
+# unnecessary synchronization overhead without improving browser visibility.
+PROGRESS_EMIT_INTERVAL_SECONDS = 0.25
+
+# How often the destination file is durably flushed to disk during DD
+# imaging. Calling fsync() after every single block (as opposed to
+# periodically) turns imaging into a sequence of tiny synchronous disk
+# transactions and can slow throughput by an order of magnitude on spinning
+# media. Flushing every ~64MB keeps data loss on a hard crash bounded while
+# preserving throughput.
+FSYNC_INTERVAL_BYTES = 64 * 1024 * 1024
+
+
+def get_device_size(device_path: str) -> int:
+    """
+    Get the size of a block device in bytes. Shared by DDImager and
+    E01Imager, which previously each carried their own near-identical copy
+    of this logic.
+    """
+    try:
+        with open(device_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            return f.tell()
+    except OSError:
+        pass
+
+    try:
+        result = subprocess.run(
+            ["blockdev", "--getsize64", device_path],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode == 0:
+            return int(result.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    return 0
 
 
 class ImageFormat(Enum):
@@ -45,11 +84,13 @@ class ImagingConfig:
     destination_dir: str
     image_name: str
     image_format: ImageFormat
-    compression: CompressionLevel = CompressionLevel.FAST
-    split_size_mb: int = 2048  # 2GB default for E01
+    compression: CompressionLevel = CompressionLevel.BEST
+    split_size_mb: int = 8192  # 8 GiB default for E01
     verify_hashes: bool = True
     hash_algorithms: list = field(default_factory=lambda: ["md5", "sha256"])
-    block_size: int = 65536  # 64KB default
+    block_size: int = 1024 * 1024  # 1MB default — far fewer syscalls than 64KB
+                                    # for sequential reads of large media, with
+                                    # negligible extra memory cost.
 
     @property
     def destination_path(self) -> str:
@@ -109,17 +150,17 @@ class HashCalculator:
         self._init_hashes()
 
 
-class DDImager(QThread):
+class DDImager(threading.Thread):
     """Thread for DD (raw) imaging with progress tracking and hashing."""
 
-    progress_updated = Signal(ImagingProgress)
-    log_message = Signal(str)
-
-    def __init__(self, config: ImagingConfig, parent=None):
-        super().__init__(parent)
+    def __init__(self, config: ImagingConfig):
+        super().__init__(daemon=True, name="dd-imager")
         self.config = config
         self._cancelled = False
         self._progress = ImagingProgress()
+        self.progress_updated = Event()
+        self.log_message = Event()
+        self.finished = Event()
 
     def cancel(self):
         """Request cancellation of the imaging job."""
@@ -128,6 +169,12 @@ class DDImager(QThread):
         self.log_message.emit("Cancellation requested...")
 
     def run(self):
+        try:
+            self._execute()
+        finally:
+            self.finished.emit()
+
+    def _execute(self):
         """Execute DD imaging."""
         logger.info(f"Starting DD imaging: {self.config.source_device} -> {self.config.destination_path}")
         self.log_message.emit(f"Starting DD imaging of {self.config.source_device}")
@@ -141,7 +188,7 @@ class DDImager(QThread):
                 raise FileNotFoundError(f"Source device not found: {self.config.source_device}")
 
             # Get source size
-            source_size = self._get_device_size(self.config.source_device)
+            source_size = get_device_size(self.config.source_device)
             self._progress.bytes_total = source_size
 
             # Ensure destination directory exists
@@ -162,10 +209,18 @@ class DDImager(QThread):
 
             start_time = time.time()
             bytes_read_total = 0
+            bytes_since_fsync = 0
             block_size = self.config.block_size
 
+            # Track a short window so "current speed" reflects recent
+            # throughput rather than being identical to the all-time average.
+            window_start_time = start_time
+            window_start_bytes = 0
+            last_emit_time = start_time
+
             # Open source and destination
-            with open(self.config.source_device, "rb") as src,                  open(self.config.destination_path, "wb") as dst:
+            with open(self.config.source_device, "rb") as src, \
+                    open(self.config.destination_path, "wb") as dst:
 
                 self._progress.status = "imaging"
                 self.log_message.emit("Imaging in progress...")
@@ -175,17 +230,22 @@ class DDImager(QThread):
                     if not chunk:
                         break
 
-                    # Write chunk
                     dst.write(chunk)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-
-                    # Update hashes
                     hash_calc.update(chunk)
 
-                    # Update progress
-                    bytes_read_total += len(chunk)
-                    elapsed = time.time() - start_time
+                    chunk_len = len(chunk)
+                    bytes_read_total += chunk_len
+                    bytes_since_fsync += chunk_len
+
+                    # Durability without paying an fsync per block: flush
+                    # periodically instead of after every 1MB read.
+                    if bytes_since_fsync >= FSYNC_INTERVAL_BYTES:
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                        bytes_since_fsync = 0
+
+                    now = time.time()
+                    elapsed = now - start_time
 
                     self._progress.bytes_read = bytes_read_total
                     self._progress.bytes_written = bytes_read_total
@@ -193,7 +253,18 @@ class DDImager(QThread):
 
                     if elapsed > 0:
                         self._progress.average_speed_mbps = (bytes_read_total / elapsed) / (1024 * 1024)
-                        # Calculate current speed based on last chunk (smoothed)
+
+                    # Recompute the windowed "current" speed roughly once a
+                    # second so it reflects recent throughput, then reset the
+                    # window — cheap since it only runs a handful of times a
+                    # second regardless of block size.
+                    window_elapsed = now - window_start_time
+                    if window_elapsed >= 1.0:
+                        window_bytes = bytes_read_total - window_start_bytes
+                        self._progress.current_speed_mbps = (window_bytes / window_elapsed) / (1024 * 1024)
+                        window_start_time = now
+                        window_start_bytes = bytes_read_total
+                    elif self._progress.current_speed_mbps == 0.0:
                         self._progress.current_speed_mbps = self._progress.average_speed_mbps
 
                     if source_size > 0:
@@ -204,7 +275,19 @@ class DDImager(QThread):
                                 remaining_bytes / (self._progress.average_speed_mbps * 1024 * 1024)
                             )
 
-                    self.progress_updated.emit(self._progress)
+                    # Throttle web progress events: emitting for every block
+                    # would mean millions of cross-thread deliveries on a
+                    # large drive. A fixed interval is plenty responsive.
+                    if now - last_emit_time >= PROGRESS_EMIT_INTERVAL_SECONDS:
+                        self.progress_updated.emit(self._progress)
+                        last_emit_time = now
+
+                # Final flush so no buffered data is lost, and a final
+                # progress emit so the UI always reflects the true end state
+                # even if it arrived between throttled emits.
+                dst.flush()
+                os.fsync(dst.fileno())
+                self.progress_updated.emit(self._progress)
 
                 if self._cancelled:
                     self._progress.status = "cancelled"
@@ -251,7 +334,7 @@ class DDImager(QThread):
             # Finalize real-time activity log with error
             try:
                 self.activity_log.finalize(self._progress, "FAILED", command_str)
-            except:
+            except Exception:
                 pass  # activity_log might not be initialized
 
             self._progress.status = "error"
@@ -259,25 +342,6 @@ class DDImager(QThread):
             self._progress.error_message = error_msg
             self.log_message.emit(f"ERROR: {error_msg}")
             self.progress_updated.emit(self._progress)
-
-    def _get_device_size(self, device_path: str) -> int:
-        """Get the size of a block device in bytes."""
-        try:
-            with open(device_path, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                return f.tell()
-        except OSError:
-            # Fallback: use blockdev
-            try:
-                result = subprocess.run(
-                    ["blockdev", "--getsize64", device_path],
-                    capture_output=True, text=True, timeout=5
-                )
-                if result.returncode == 0:
-                    return int(result.stdout.strip())
-            except Exception:
-                pass
-        return 0
 
     def _save_hash_file(self, hashes: Dict[str, str]):
         """Save hash values to a companion file."""
@@ -299,18 +363,18 @@ class DDImager(QThread):
             logger.warning(f"Could not save hash file: {e}")
 
 
-class E01Imager(QThread):
+class E01Imager(threading.Thread):
     """Thread for E01 (Expert Witness Format) imaging using ewfacquire."""
 
-    progress_updated = Signal(ImagingProgress)
-    log_message = Signal(str)
-
-    def __init__(self, config: ImagingConfig, parent=None):
-        super().__init__(parent)
+    def __init__(self, config: ImagingConfig):
+        super().__init__(daemon=True, name="e01-imager")
         self.config = config
         self._cancelled = False
         self._progress = ImagingProgress()
         self._process = None
+        self.progress_updated = Event()
+        self.log_message = Event()
+        self.finished = Event()
 
     def cancel(self):
         """Request cancellation of the imaging job."""
@@ -322,6 +386,12 @@ class E01Imager(QThread):
         self.log_message.emit("Cancellation requested...")
 
     def run(self):
+        try:
+            self._execute()
+        finally:
+            self.finished.emit()
+
+    def _execute(self):
         """Execute E01 imaging using ewfacquire."""
         logger.info(f"Starting E01 imaging: {self.config.source_device} -> {self.config.destination_path}")
         self.log_message.emit(f"Starting E01 imaging of {self.config.source_device}")
@@ -336,7 +406,7 @@ class E01Imager(QThread):
                 raise FileNotFoundError(f"Source device not found: {self.config.source_device}")
 
             # Get source size
-            source_size = self._get_device_size(self.config.source_device)
+            source_size = get_device_size(self.config.source_device)
             self._progress.bytes_total = source_size
 
             # Ensure destination directory exists
@@ -404,6 +474,10 @@ class E01Imager(QThread):
             self._progress.status = "complete"
             self._progress.is_complete = True
             self._progress.percentage = 100.0
+            # On success the complete source has been acquired. ewfacquire
+            # may omit the final size line, so retain a correct final total.
+            self._progress.bytes_read = max(self._progress.bytes_read, source_size)
+            self._progress.bytes_written = self._progress.bytes_read
 
             # Log detailed completion
             command_str = ' '.join(self._build_command())
@@ -433,7 +507,7 @@ class E01Imager(QThread):
                 if hasattr(self, 'activity_log') and self.activity_log:
                     self.activity_log.log_message(f"ERROR: {error_msg}")
                     self.activity_log.finalize(self._progress, "FAILED", command_str)
-            except:
+            except Exception:
                 pass
 
             self._progress.status = "error"
@@ -458,12 +532,18 @@ class E01Imager(QThread):
         base_name = Path(self.config.destination_path).with_suffix("").name
         dest_dir = Path(self.config.destination_dir)
 
+        # ewfacquire expects the segment size passed to -S in bytes, while
+        # the UI and ImagingConfig expose it in MiB for operator usability.
+        # Passing the raw MiB number made ewfacquire ignore the too-small
+        # value and silently use its roughly 1.4 GiB default instead.
+        segment_size_bytes = self.config.split_size_mb * 1024 * 1024
+
         cmd = [
             "ewfacquire",
             "-u",  # Unattended mode
             "-t", str(dest_dir / base_name),  # Target path (without extension)
             "-c", self.config.compression.value,  # Compression level
-            "-S", str(self.config.split_size_mb),  # Split size in MB
+            "-S", str(segment_size_bytes),  # Segment size in bytes
             "-d", "sha256",  # Calculate SHA-256
             "-d", "md5",     # Calculate MD5
             "-l", str(dest_dir / f"{base_name}_ewfacquire.log"),  # Log file
@@ -489,6 +569,9 @@ class E01Imager(QThread):
             size_unit = size_match.group(2).upper()
             multipliers = {"B": 1, "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
             self._progress.bytes_read = int(size_val * multipliers.get(size_unit, 1))
+            # The acquired source amount is the best available equivalent of
+            # bytes written for an E01 image while it is being compressed.
+            self._progress.bytes_written = self._progress.bytes_read
 
         # Match speed
         speed_match = re.search(r'at\s+([\d.]+)\s+(GiB|MiB|KiB|B)/s', line, re.IGNORECASE)
@@ -499,30 +582,23 @@ class E01Imager(QThread):
             self._progress.current_speed_mbps = (speed_val * multipliers.get(speed_unit, 1)) / (1024 * 1024)
         elif self._progress.elapsed_seconds > 0:
             # Fallback: use average speed if ewfacquire doesn't report speed
-            self._progress.current_speed_mbps =                 (self._progress.bytes_read / self._progress.elapsed_seconds) / (1024 * 1024)
+            self._progress.current_speed_mbps = (
+                self._progress.bytes_read / self._progress.elapsed_seconds
+            ) / (1024 * 1024)
 
         # Update elapsed and remaining
         self._progress.elapsed_seconds = time.time() - start_time
 
         if source_size > 0 and self._progress.current_speed_mbps > 0:
             remaining_bytes = source_size - self._progress.bytes_read
-            self._progress.estimated_remaining_seconds =                 remaining_bytes / (self._progress.current_speed_mbps * 1024 * 1024)
+            self._progress.estimated_remaining_seconds = (
+                remaining_bytes / (self._progress.current_speed_mbps * 1024 * 1024)
+            )
 
         if self._progress.elapsed_seconds > 0:
-            self._progress.average_speed_mbps =                 (self._progress.bytes_read / self._progress.elapsed_seconds) / (1024 * 1024)
-
-    def _get_device_size(self, device_path: str) -> int:
-        """Get the size of a block device in bytes."""
-        try:
-            result = subprocess.run(
-                ["blockdev", "--getsize64", device_path],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-        except Exception:
-            pass
-        return 0
+            self._progress.average_speed_mbps = (
+                self._progress.bytes_read / self._progress.elapsed_seconds
+            ) / (1024 * 1024)
 
     def _read_e01_hashes(self) -> Dict[str, str]:
         """Read hash values from ewfacquire log or ewfinfo."""

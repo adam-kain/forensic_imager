@@ -7,29 +7,41 @@ Requires: open-iscsi (iscsiadm)
 
 import os
 import re
+import shutil
+import socket
+import struct
 import subprocess
 import logging
 import time
+import threading
+import concurrent.futures
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
-from PySide6.QtCore import QThread, Signal
+
+from utils.common import run_cmd
+from utils.events import Event
 
 logger = logging.getLogger(__name__)
 
+# Fixed initiator IQN used for all iSCSI sessions (vendor-specific requirement).
+INITIATOR_IQN = "iqn.2013-06.com.logicube.falcon:initiator"
+
 
 def caesar_encode(string: str, shift: int = 4) -> str:
-    """Caesar cipher encode: shifts alphabetic characters by `shift` positions.
-    This matches the password generation used by the Logicube iSCSI server.
+    """Generate the Logicube password from an IQN.
+
+    Logicube removes every non-alphabetic IQN character first, then shifts
+    each remaining lowercase letter by four positions.  IQN values are
+    normally lowercase; handling uppercase explicitly keeps the helper
+    deterministic for all input.
     """
-    cipher = ""
-    for c in string:
-        if c.isalpha():
-            cipher_char = ord(c) + shift
-            if cipher_char > ord('z'):
-                cipher_char -= 26
-            final_char = chr(cipher_char)
-            cipher += final_char
-    return cipher
+    cipher = []
+    for char in string:
+        if 'a' <= char <= 'z':
+            cipher.append(chr((ord(char) - ord('a') + shift) % 26 + ord('a')))
+        elif 'A' <= char <= 'Z':
+            cipher.append(chr((ord(char) - ord('A') + shift) % 26 + ord('A')))
+    return ''.join(cipher)
 
 
 @dataclass
@@ -52,73 +64,95 @@ class ISCSITarget:
         return f"{self.iqn} @ {self.portal_ip}"
 
 
-class ISCSIManager(QThread):
-    """Manages iSCSI discovery and connection in background."""
+class ISCSIManager:
+    """Manages iSCSI operations using standard-library background threads."""
 
-    discovery_complete = Signal(list)  # List[ISCSITarget]
-    login_complete = Signal(bool, str)  # success, message
-    logout_complete = Signal(bool, str)  # success, message
-    cleanup_complete = Signal(bool, str)  # success, message
+    def __init__(self):
+        self.discovery_complete = Event()  # List[ISCSITarget]
+        self.login_complete = Event()      # success, message
+        self.logout_complete = Event()     # success, message
+        self.cleanup_complete = Event()    # success, message
+        self._thread: Optional[threading.Thread] = None
+        self._operation_lock = threading.Lock()
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._running = True
-        self._operation = None
-        self._target = None
+    def _start_operation(self, operation: str, target=None) -> bool:
+        """Start one asynchronous operation without sharing Qt thread state."""
+        with self._operation_lock:
+            if self._thread and self._thread.is_alive():
+                logger.warning("iSCSI operation already in progress")
+                return False
+            self._thread = threading.Thread(
+                target=self._run_operation,
+                args=(operation, target),
+                daemon=True,
+                name=f"iscsi-{operation}",
+            )
+            self._thread.start()
+            return True
 
     def discover(self, portal_ip: str = ""):
         """Start discovery on a specific portal or all available."""
-        self._operation = "discover"
-        self._target = portal_ip
-        if not self.isRunning():
-            self.start()
+        return self._start_operation("discover", portal_ip)
 
     def cleanup(self):
-        """Start iSCSI cleanup in background thread."""
-        self._operation = "cleanup"
-        self._target = None
-        if not self.isRunning():
-            self.start()
+        """Start iSCSI cleanup in a background thread."""
+        return self._start_operation("cleanup")
 
     def login(self, target: ISCSITarget):
         """Login to a specific target."""
-        self._operation = "login"
-        self._target = target
-        if not self.isRunning():
-            self.start()
+        return self._start_operation("login", target)
 
     def logout(self, target: ISCSITarget):
         """Logout from a specific target."""
-        self._operation = "logout"
-        self._target = target
-        if not self.isRunning():
-            self.start()
+        return self._start_operation("logout", target)
 
-    def run(self):
-        """Execute the pending iSCSI operation."""
-        if self._operation == "discover":
-            targets = self._do_discovery(self._target)
-            self.discovery_complete.emit(targets)
-        elif self._operation == "login":
-            success, msg = self._do_login(self._target)
+    def _run_operation(self, operation: str, target=None):
+        """Execute one queued operation and emit the matching event."""
+        if operation == "discover":
+            self.discovery_complete.emit(self._do_discovery(target))
+        elif operation == "login":
+            success, msg = self._do_login(target)
             self.login_complete.emit(success, msg)
-        elif self._operation == "logout":
-            success, msg = self._do_logout(self._target)
+        elif operation == "logout":
+            success, msg = self._do_logout(target)
             self.logout_complete.emit(success, msg)
-        elif self._operation == "cleanup":
+        elif operation == "cleanup":
             success, msg = self.cleanup_iscsi()
             self.cleanup_complete.emit(success, msg)
 
     def _check_iscsiadm(self) -> bool:
         """Check if iscsiadm is installed."""
-        try:
-            result = subprocess.run(
-                ["which", "iscsiadm"],
-                capture_output=True, timeout=5
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
+        result = run_cmd(["which", "iscsiadm"], timeout=5)
+        return bool(result and result.returncode == 0)
+
+    def _iscsiadm_sessions(self) -> Optional[str]:
+        """Run `iscsiadm -m session` and return stdout, or None on failure.
+        This exact call is used by several methods (discovery dedup, login
+        verification, logout, connected-device listing); centralizing it
+        means the invocation pattern only needs to be right in one place.
+        """
+        result = run_cmd(["iscsiadm", "-m", "session"], timeout=10)
+        if result and result.returncode == 0:
+            return result.stdout
+        return None
+
+    @staticmethod
+    def _systemctl(action: str, unit: str, timeout: float = 10) -> None:
+        """Best-effort systemctl call; failures are logged but never raised,
+        matching the previous fire-and-forget behavior."""
+        run_cmd(["systemctl", action, unit], timeout=timeout)
+
+    @staticmethod
+    def _purge_dir_contents(directory: str) -> None:
+        """Remove all subdirectories inside `directory`, if it exists.
+        Used to clear the iscsiadm node/send_targets databases during reset.
+        """
+        if not os.path.exists(directory):
+            return
+        for item in os.listdir(directory):
+            item_path = os.path.join(directory, item)
+            if os.path.isdir(item_path):
+                shutil.rmtree(item_path, ignore_errors=True)
 
     def _do_discovery(self, portal_ip: str = "") -> List[ISCSITarget]:
         """Discover iSCSI targets."""
@@ -151,16 +185,9 @@ class ISCSIManager(QThread):
             # Set fixed initiator IQN
             self._set_initiator_iqn()
 
-            result = subprocess.run(
-                ["pgrep", "iscsid"],
-                capture_output=True, timeout=2
-            )
-            if result.returncode != 0:
-                # Try to start iscsid
-                subprocess.run(
-                    ["systemctl", "start", "iscsid"],
-                    capture_output=True, timeout=10
-                )
+            result = run_cmd(["pgrep", "iscsid"], timeout=2, text=False)
+            if not result or result.returncode != 0:
+                self._systemctl("start", "iscsid")
                 time.sleep(1)
         except Exception as e:
             logger.warning(f"Could not ensure iscsid: {e}")
@@ -179,24 +206,20 @@ class ISCSIManager(QThread):
                             break
 
             # Update if different
-            if current != "iqn.2013-06.com.logicube.falcon:initiator":
+            if current != INITIATOR_IQN:
                 # Backup original if exists
                 if os.path.exists(initiator_file) and not os.path.exists(f"{initiator_file}.backup"):
-                    import shutil
                     shutil.copy2(initiator_file, f"{initiator_file}.backup")
 
                 with open(initiator_file, "w") as f:
                     f.write("## DO NOT EDIT OR REMOVE THIS FILE!\n")
                     f.write("## If you remove this file, the iSCSI daemon will not start.\n")
-                    f.write(f"InitiatorName=iqn.2013-06.com.logicube.falcon:initiator\n")
+                    f.write(f"InitiatorName={INITIATOR_IQN}\n")
 
-                logger.info(f"Set iSCSI initiator IQN to: iqn.2013-06.com.logicube.falcon:initiator")
+                logger.info(f"Set iSCSI initiator IQN to: {INITIATOR_IQN}")
 
                 # Restart iscsid to apply new initiator name
-                subprocess.run(
-                    ["systemctl", "restart", "iscsid"],
-                    capture_output=True, timeout=10
-                )
+                self._systemctl("restart", "iscsid")
                 time.sleep(1)
         except Exception as e:
             logger.warning(f"Could not set initiator IQN: {e}")
@@ -290,9 +313,6 @@ class ISCSIManager(QThread):
         """Get all local IPv4 subnets from network interfaces (excluding loopback)."""
         subnets = []
         try:
-            import socket
-            import struct
-
             # Parse local network interfaces via "ip" command
             result = subprocess.run(
                 ["ip", "-4", "-o", "addr", "show"],
@@ -349,9 +369,6 @@ class ISCSIManager(QThread):
     def _scan_subnets_parallel(self, subnets: List[str], already_scanned: set) -> List[ISCSITarget]:
         """Scan local subnets for iSCSI targets using optimized parallel port checks."""
         all_targets = []
-        import concurrent.futures
-        import socket
-        import struct
 
         def scan_subnet(subnet: str) -> List[ISCSITarget]:
             """Scan a single subnet: gateway first, then common server IPs in parallel."""
@@ -415,27 +432,18 @@ class ISCSIManager(QThread):
 
     def _check_port(self, ip: str, port: int, timeout: float = 1.0) -> bool:
         """Quickly check if a port is open."""
-        import socket
         try:
             with socket.create_connection((ip, port), timeout=timeout):
                 return True
-        except:
+        except OSError:
             return False
 
     def _is_logged_in(self, iqn: str, portal: str) -> bool:
         """Check if a session exists for this target (IQN + portal)."""
-        try:
-            result = subprocess.run(
-                ["iscsiadm", "-m", "session"],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0:
-                for line in result.stdout.strip().split("\n"):
-                    if iqn in line and portal in line:
-                        return True
-        except Exception:
-            pass
-        return False
+        sessions = self._iscsiadm_sessions()
+        if sessions is None:
+            return False
+        return any(iqn in line and portal in line for line in sessions.strip().split("\n"))
 
     def _find_block_device(self, iqn: str) -> str:
         """Find the block device associated with a logged-in iSCSI target."""
@@ -485,36 +493,15 @@ class ISCSIManager(QThread):
             # (Matches manual workflow: no logoutall, just stop/purge/start)
 
             # 1. Stop iscsid service and socket
-            subprocess.run(
-                ["systemctl", "stop", "iscsid"],
-                capture_output=True, timeout=10
-            )
-            subprocess.run(
-                ["systemctl", "stop", "iscsid.socket"],
-                capture_output=True, timeout=10
-            )
+            self._systemctl("stop", "iscsid")
+            self._systemctl("stop", "iscsid.socket")
 
             # 2. Purge ALL node and send_targets databases
-            nodes_dir = "/var/lib/iscsi/nodes"
-            send_targets_dir = "/var/lib/iscsi/send_targets"
-            if os.path.exists(nodes_dir):
-                for item in os.listdir(nodes_dir):
-                    item_path = os.path.join(nodes_dir, item)
-                    if os.path.isdir(item_path):
-                        import shutil
-                        shutil.rmtree(item_path)
-            if os.path.exists(send_targets_dir):
-                for item in os.listdir(send_targets_dir):
-                    item_path = os.path.join(send_targets_dir, item)
-                    if os.path.isdir(item_path):
-                        import shutil
-                        shutil.rmtree(item_path)
+            self._purge_dir_contents("/var/lib/iscsi/nodes")
+            self._purge_dir_contents("/var/lib/iscsi/send_targets")
 
             # 3. Restart iscsid
-            subprocess.run(
-                ["systemctl", "start", "iscsid"],
-                capture_output=True, timeout=10
-            )
+            self._systemctl("start", "iscsid")
 
             # === FRESH CONNECT ===
             # 4. Discover on the specific portal
@@ -558,7 +545,10 @@ class ISCSIManager(QThread):
 
     def _configure_chap(self, target: ISCSITarget) -> Tuple[bool, str]:
         """Configure CHAP authentication for a target."""
-        logger.info(f"_configure_chap called for {target.iqn}, password: {target.chap_password}")
+        # Credentials are never written to the log (previously the plaintext
+        # password was logged twice here) — only the fact that CHAP is being
+        # configured, and for whom.
+        logger.info(f"Configuring CHAP for {target.iqn} (username: {target.chap_username or '<none>'})")
         try:
             # Set CHAP username (node.session.auth.username)
             result = subprocess.run(
@@ -579,14 +569,13 @@ class ISCSIManager(QThread):
                 return False, f"Failed to set CHAP username: {result.stderr}"
 
             # Set CHAP password
-            logger.info(f"Setting CHAP password for {target.iqn}: {target.chap_password}")
             result = subprocess.run(
                 ["iscsiadm", "-m", "node", "-T", target.iqn, "-p", target.portal,
                  "--op=update", "--name=node.session.auth.password", f"--value={target.chap_password}"],
                 capture_output=True, text=True, timeout=10
             )
             if result.returncode != 0:
-                return False, f"Failed to set CHAP password: {result.stderr}"
+                return False, "Failed to set CHAP password"
 
             logger.info(f"CHAP configured for {target.iqn} with username: {target.chap_username}")
             return True, "CHAP configured"
@@ -612,19 +601,14 @@ class ISCSIManager(QThread):
 
         try:
             # First, try to find the active session for this target
-            result = subprocess.run(
-                ["iscsiadm", "-m", "session"],
-                capture_output=True, text=True, timeout=10
-            )
-            
-            if result.returncode != 0 or not result.stdout.strip():
+            sessions = self._iscsiadm_sessions()
+            if not sessions or not sessions.strip():
                 return False, "No active iSCSI sessions found."
-            
+
             session_id = None
-            for line in result.stdout.strip().split("\n"):
+            for line in sessions.strip().split("\n"):
                 if target.iqn in line:
                     # Parse session ID from line: "tcp: [1] <iqn> ..."
-                    import re
                     sid_match = re.search(r'\[(\d+)\]', line)
                     if sid_match:
                         session_id = sid_match.group(1)
@@ -663,47 +647,23 @@ class ISCSIManager(QThread):
         """
         try:
             # Step 1: Logout from all active sessions
-            result = subprocess.run(
-                ["iscsiadm", "-m", "session"],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0 and result.stdout.strip():
+            sessions = self._iscsiadm_sessions()
+            if sessions and sessions.strip():
                 subprocess.run(
                     ["iscsiadm", "-m", "node", "--logoutall=all"],
                     capture_output=True, timeout=30
                 )
 
             # Step 2: Stop iscsid service and socket
-            subprocess.run(
-                ["systemctl", "stop", "iscsid"],
-                capture_output=True, timeout=10
-            )
-            subprocess.run(
-                ["systemctl", "stop", "iscsid.socket"],
-                capture_output=True, timeout=10
-            )
+            self._systemctl("stop", "iscsid")
+            self._systemctl("stop", "iscsid.socket")
 
             # Step 3: Purge node and send_targets databases
-            nodes_dir = "/var/lib/iscsi/nodes"
-            send_targets_dir = "/var/lib/iscsi/send_targets"
-            if os.path.exists(nodes_dir):
-                for item in os.listdir(nodes_dir):
-                    item_path = os.path.join(nodes_dir, item)
-                    if os.path.isdir(item_path):
-                        import shutil
-                        shutil.rmtree(item_path)
-            if os.path.exists(send_targets_dir):
-                for item in os.listdir(send_targets_dir):
-                    item_path = os.path.join(send_targets_dir, item)
-                    if os.path.isdir(item_path):
-                        import shutil
-                        shutil.rmtree(item_path)
+            self._purge_dir_contents("/var/lib/iscsi/nodes")
+            self._purge_dir_contents("/var/lib/iscsi/send_targets")
 
             # Step 4: Restart iscsid
-            subprocess.run(
-                ["systemctl", "start", "iscsid"],
-                capture_output=True, timeout=10
-            )
+            self._systemctl("start", "iscsid")
 
             logger.info("iSCSI cleanup completed successfully")
             return True, "iSCSI cleanup completed. All old connections cleared."
@@ -713,33 +673,41 @@ class ISCSIManager(QThread):
             return False, f"iSCSI cleanup failed: {e}"
 
     def get_connected_iscsi_devices(self) -> List[dict]:
-        """Get list of currently connected iSCSI block devices."""
+        """Return every active iSCSI session with its current device details.
+
+        The session remains visible even while Linux is still enumerating the
+        block device after login, which keeps the web overview truthful during
+        that short transition.
+        """
         devices = []
-        try:
-            result = subprocess.run(
-                ["iscsiadm", "-m", "session"],
-                capture_output=True, text=True, timeout=5
+        sessions = self._iscsiadm_sessions()
+        if not sessions:
+            return devices
+
+        for line in sessions.strip().split("\n"):
+            if not line.strip():
+                continue
+            # Common iscsiadm formats include either:
+            #   tcp: [1] 192.168.1.100:3260,1 iqn.2024-01.example:disk
+            # or a descriptive "portal 192.168.1.100:3260" suffix.
+            iqn_match = re.search(r'(iqn\.[^\s]+)', line)
+            portal_match = re.search(
+                r'(?:portal\s+)?(\d{1,3}(?:\.\d{1,3}){3}:\d+)(?:,\d+)?', line
             )
-            if result.returncode == 0:
-                for line in result.stdout.strip().split("\n"):
-                    if line.strip():
-                        # Parse session info
-                        # Format: tcp: [1] iqn.2024-01.com.vendor:disk1 (non-flash) portal 192.168.1.100:3260
-                        iqn_match = re.search(r'(iqn\.[^\s]+)', line)
-                        portal_match = re.search(r'portal\s+(\d+\.\d+\.\d+\.\d+)', line)
-                        
-                        if iqn_match:
-                            iqn = iqn_match.group(1)
-                            portal_ip = portal_match.group(1) if portal_match else ""
-                            block_dev = self._find_block_device(iqn)
-                            if block_dev:
-                                devices.append({
-                                    "iqn": iqn,
-                                    "block_device": block_dev,
-                                    "portal_ip": portal_ip,
-                                    "type": "iSCSI"
-                                })
-        except Exception as e:
-            logger.debug(f"Could not get iSCSI sessions: {e}")
+            if not iqn_match:
+                continue
+
+            iqn = iqn_match.group(1)
+            portal = portal_match.group(1) if portal_match else ""
+            portal_ip = portal.split(':', 1)[0] if portal else ""
+            block_dev = self._find_block_device(iqn)
+            devices.append({
+                "iqn": iqn,
+                "portal": portal,
+                "portal_ip": portal_ip,
+                "block_device": block_dev,
+                "device_name": os.path.basename(block_dev) if block_dev else "",
+                "type": "iSCSI",
+            })
 
         return devices

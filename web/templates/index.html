@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Forensic Storage Imager</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='remote-picker-v11') }}">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────── -->
+<div class="header">
+    <h1>Forensic Storage Imager</h1>
+    <div class="header-right">
+        <span class="header-viewers" title="Connected browsers receiving live updates"><span class="viewers-icon">◉</span> <span id="viewer-count">—</span></span>
+        <span><span class="status-dot"></span><span id="sse-status">Connecting…</span></span>
+    </div>
+</div>
+
+<!-- ── Tab Navigation ─────────────────────────────────── -->
+<nav class="tab-nav">
+    <button class="tab-btn active" data-tab="tab-new-job">New Job</button>
+    <button class="tab-btn" data-tab="tab-jobs">Active Jobs</button>
+    <button class="tab-btn" data-tab="tab-iscsi">iSCSI Discovery</button>
+    <button class="tab-btn" data-tab="tab-log">Activity Log</button>
+</nav>
+
+<!-- ── Main Content ───────────────────────────────────── -->
+<div class="main">
+
+    <!-- TAB: New Job -->
+    <div id="tab-new-job" class="tab-panel active">
+
+        <!-- Drive Selection -->
+        <div class="group-box">
+            <div class="group-box-header">
+                <span>Source Drive Selection</span>
+                <button class="btn btn-sm" onclick="refreshDrives()">Refresh</button>
+            </div>
+            <div class="group-box-body">
+                <div class="table-wrap">
+                    <table id="drive-table">
+                        <thead>
+                            <tr>
+                                <th>Device</th>
+                                <th>Model</th>
+                                <th>Vendor</th>
+                                <th>Size</th>
+                                <th>Type</th>
+                                <th>Serial</th>
+                                <th>iSCSI Portal</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+                <div id="selected-drive-info" style="margin-top:10px;font-size:9pt;color:var(--text-muted)">
+                    Click a row to select a drive
+                </div>
+
+                <div id="bitlocker-unlock-panel" class="bitlocker-panel" hidden>
+                    <div class="bitlocker-panel-header">BitLocker Unlock</div>
+                    <p id="bitlocker-selected-source" class="bitlocker-help"></p>
+                    <p class="bitlocker-help">Provide an authorized password or 48-digit recovery key. The secret is used only for this unlock attempt and is never stored or shown in logs.</p>
+                    <div class="form-row">
+                        <div class="form-group" style="max-width:210px">
+                            <label>Credential Type</label>
+                            <select id="bitlocker-secret-kind" onchange="updateBitLockerCredentialInput()">
+                                <option value="password">Password</option>
+                                <option value="recovery_key">Recovery Key</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label id="bitlocker-secret-label">BitLocker Password</label>
+                            <input type="password" id="bitlocker-secret" autocomplete="new-password" placeholder="Enter authorized BitLocker password">
+                        </div>
+                        <div class="form-group" style="flex:0 0 auto">
+                            <label>&nbsp;</label>
+                            <button type="button" class="btn" onclick="unlockSelectedBitLocker()">Unlock Read-Only</button>
+                        </div>
+                    </div>
+                    <p class="bitlocker-warning">Use this feature only for evidence you are authorized to access. For remote use, protect the web connection with an approved secure network or HTTPS reverse proxy.</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="group-box" id="bitlocker-sources-box">
+            <div class="group-box-header">
+                <span>Unlocked BitLocker Sources</span>
+                <button class="btn btn-sm btn-outline" onclick="refreshBitLockerSources()">Refresh</button>
+            </div>
+            <div class="group-box-body">
+                <p class="bitlocker-help">Selecting an unlocked source creates an unencrypted logical image from the read-only mapper. The encrypted original remains unchanged.</p>
+                <div class="table-wrap">
+                    <table id="bitlocker-sources-table">
+                        <thead>
+                            <tr>
+                                <th>Encrypted Source</th>
+                                <th>Decrypted Source</th>
+                                <th>Size</th>
+                                <th>Unlocked</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="5" style="text-align:center;color:#999;padding:20px">No BitLocker sources unlocked</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Job Configuration -->
+        <div class="group-box">
+            <div class="group-box-header"><span>Job Configuration</span></div>
+            <div class="group-box-body">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Source Device</label>
+                        <input type="text" id="source-device" readonly placeholder="Select from table above">
+                    </div>
+                    <div class="form-group" style="max-width:120px">
+                        <label>Block Size</label>
+                        <select id="block-size">
+                            <option value="1048576" selected>1 MB</option>
+                            <option value="65536">64 KB</option>
+                            <option value="131072">128 KB</option>
+                            <option value="262144">256 KB</option>
+                            <option value="524288">512 KB</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Destination Directory</label>
+                        <div style="display:flex;gap:8px">
+                            <input type="text" id="dest-dir" value="/mnt" placeholder="/mnt/case_001">
+                            <button type="button" class="btn btn-outline" onclick="browseDestinationDirectory()">Browse…</button>
+                        </div>
+                    </div>
+                    <div class="form-group" style="flex:0 0 auto">
+                        <label>&nbsp;</label>
+                        <button type="button" class="btn btn-outline" onclick="validateDestination()">Validate</button>
+                    </div>
+                </div>
+                <div id="destination-validation" class="validation-status" role="status" aria-live="polite"></div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Image Name</label>
+                        <input type="text" id="image-name" placeholder="e.g. evidence_disk1">
+                    </div>
+                    <div class="form-group" style="max-width:200px">
+                        <label>Format</label>
+                        <select id="format-select">
+                            <option value="DD">DD (Raw)</option>
+                            <option value="E01" selected>E01 (Expert Witness)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="max-width:140px">
+                        <label>Compression</label>
+                        <select id="compression-select">
+                            <option value="fast">Fast</option>
+                            <option value="none">None</option>
+                            <option value="best" selected>Best</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="max-width:120px">
+                        <label>Split Size (MB)</label>
+                        <input type="number" id="split-size" value="8192" min="100">
+                    </div>
+                </div>
+
+                <div class="form-row" style="align-items:center">
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="auto-start" checked>
+                        Start imaging immediately after creation
+                    </label>
+                </div>
+
+                <div style="margin-top:12px;display:flex;gap:10px">
+                    <button class="btn" onclick="createJob()">Create Job</button>
+                    <button class="btn btn-outline" onclick="refreshDrives()">Refresh Drives</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB: Active Jobs -->
+    <div id="tab-jobs" class="tab-panel">
+        <div class="group-box">
+            <div class="group-box-header">
+                <span>Imaging Jobs</span>
+            </div>
+            <div class="group-box-body" id="jobs-container">
+                <div class="empty-state"><p>No imaging jobs yet</p></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB: iSCSI Discovery -->
+    <div id="tab-iscsi" class="tab-panel">
+        <div class="group-box">
+            <div class="group-box-header"><span>iSCSI Discovery</span></div>
+            <div class="group-box-body">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Portal IP (leave empty for auto-scan)</label>
+                        <input type="text" id="iscsi-portal" placeholder="e.g. 192.168.1.100">
+                    </div>
+                    <div style="flex:0 0 auto;display:flex;gap:8px;align-items:flex-end">
+                        <button class="btn" id="btn-discover" onclick="discoverTargets()">Discover Targets</button>
+                        <button class="btn btn-danger" onclick="iscsiCleanup()">Cleanup All</button>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>CHAP Username</label>
+                        <input type="text" id="chap-username" value="logicube" placeholder="e.g. logicube">
+                    </div>
+                    <div class="form-group">
+                        <label>CHAP Password</label>
+                        <input type="password" id="chap-password" placeholder="Generated per target IQN; edit for a custom password">
+                    </div>
+                </div>
+
+                <div class="table-wrap" style="margin-top:16px">
+                    <table id="iscsi-table">
+                        <thead>
+                            <tr>
+                                <th>IQN</th>
+                                <th>Portal</th>
+                                <th>Size</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="5" style="text-align:center;color:#999;padding:30px">Click &quot;Discover Targets&quot; to scan for iSCSI devices</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                        </div>
+        </div>
+
+        <div class="group-box">
+            <div class="group-box-header">
+                <span>Connected iSCSI Targets</span>
+                <button class="btn btn-sm btn-outline" onclick="refreshConnectedIscsiTargets()">Refresh</button>
+            </div>
+            <div class="group-box-body">
+                <div class="table-wrap">
+                    <table id="iscsi-connected-table">
+                        <thead>
+                            <tr>
+                                <th>IQN</th>
+                                <th>Portal</th>
+                                <th>Block Device</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="5" style="text-align:center;color:#999;padding:30px">No iSCSI targets connected</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+    <!-- TAB: Activity Log -->
+    <div id="tab-log" class="tab-panel">
+        <div class="group-box">
+            <div class="group-box-header">
+                <span>Activity Log</span>
+                <button class="btn btn-sm btn-outline" onclick="clearLog()">Clear</button>
+            </div>
+            <div class="group-box-body">
+                <div class="log-container" id="activity-log"></div>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<!-- Remote Directory Browser -->
+<div id="directory-browser-modal" class="directory-browser-modal" hidden>
+    <div class="directory-browser-dialog" role="dialog" aria-modal="true" aria-labelledby="directory-browser-title">
+        <div class="directory-browser-header">
+            <h2 id="directory-browser-title">Select Destination Directory</h2>
+            <button type="button" class="directory-browser-close" onclick="closeDirectoryBrowser()" aria-label="Close">&times;</button>
+        </div>
+        <div class="directory-browser-path" id="directory-browser-path"></div>
+        <div class="directory-browser-actions">
+            <button type="button" class="btn btn-sm btn-outline" id="directory-browser-parent">Up</button>
+            <button type="button" class="btn btn-sm" onclick="createBrowserDirectory()">New Folder</button>
+            <span id="directory-browser-roots" class="directory-browser-roots"></span>
+        </div>
+        <div id="directory-browser-list" class="directory-browser-list" role="list"></div>
+        <div class="directory-browser-footer">
+            <button type="button" class="btn btn-outline" onclick="closeDirectoryBrowser()">Cancel</button>
+            <button type="button" class="btn" onclick="selectBrowserDirectory()">Select This Folder</button>
+        </div>
+    </div>
+</div>
+
+<!-- Toast Container -->
+<div class="toast-container" id="toast-container"></div>
+
+<script src="{{ url_for('static', filename='app.js', v='remote-picker-v11') }}"></script>
+</body>
+</html>

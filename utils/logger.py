@@ -1,6 +1,6 @@
 """
 Logging utility for the Forensic Imager.
-Logs to both file and console/GUI with immediate flushing.
+Logs to both file and console with immediate flushing.
 """
 
 import logging
@@ -8,6 +8,8 @@ import os
 import sys
 from pathlib import Path
 from datetime import datetime
+
+from utils.common import bytes_to_human
 
 # Global file handler reference for explicit flushing
 _file_handler = None
@@ -73,22 +75,6 @@ def flush_log():
             _file_handler.stream.flush()
 
 
-class GUILogHandler(logging.Handler):
-    """Custom logging handler that emits signals for GUI updates."""
-
-    def __init__(self, signal):
-        super().__init__()
-        self.signal = signal
-        self.setFormatter(logging.Formatter(
-            "%(asctime)s | %(levelname)-8s | %(message)s",
-            datefmt="%H:%M:%S"
-        ))
-
-    def emit(self, record):
-        msg = self.format(record)
-        self.signal.emit(msg)
-
-
 class ActivityLogWriter:
     """Real-time activity log writer that streams to file during imaging."""
 
@@ -100,13 +86,11 @@ class ActivityLogWriter:
         self._open_log()
 
     def _get_log_path(self):
-        from pathlib import Path
         base_name = Path(self.config.destination_path).stem
         return Path(self.config.destination_dir) / f"{base_name}_activity.log"
 
     def _open_log(self):
         """Open the log file and write the header."""
-        from datetime import datetime
         self._start_time = datetime.now()
         # Open in binary unbuffered mode for true real-time disk writes
         self._file = open(self.log_path, "wb", buffering=0)
@@ -116,7 +100,6 @@ class ActivityLogWriter:
 
     def _write_header(self):
         """Write the initial log header."""
-        from datetime import datetime
         header = f"""================================================================================
 FORENSIC IMAGER - REAL-TIME ACTIVITY LOG
 ================================================================================
@@ -146,9 +129,6 @@ CONFIGURATION
 
     def log_progress(self, progress):
         """Log current progress in real-time."""
-        from datetime import datetime
-        from core.drive_detector import DriveDetector
-
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         elapsed = progress.elapsed_seconds
         hours = int(elapsed // 3600)
@@ -156,8 +136,8 @@ CONFIGURATION
         secs = int(elapsed % 60)
         elapsed_str = f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
-        read_human = DriveDetector._bytes_to_human(progress.bytes_read)
-        total_human = DriveDetector._bytes_to_human(progress.bytes_total)
+        read_human = bytes_to_human(progress.bytes_read)
+        total_human = bytes_to_human(progress.bytes_total)
 
         line = f"[{timestamp}] PROGRESS: {progress.percentage:6.2f}% | "
         line += f"{read_human} / {total_human} | "
@@ -168,7 +148,6 @@ CONFIGURATION
 
     def log_message(self, message):
         """Log a message in real-time."""
-        from datetime import datetime
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._write_bytes(f"[{timestamp}] {message}\n")
 
@@ -180,9 +159,6 @@ CONFIGURATION
 
     def finalize(self, progress, status, command_used=""):
         """Finalize the log with completion/failure/cancellation info."""
-        from datetime import datetime
-        from core.drive_detector import DriveDetector
-
         end_time = datetime.now()
         elapsed = progress.elapsed_seconds
         hours = int(elapsed // 3600)
@@ -364,8 +340,6 @@ def log_imaging_cancelled(progress, config):
 def write_activity_log_to_destination(config, progress, command_used, status):
     """Write a detailed activity log file to the destination directory."""
     try:
-        from datetime import datetime
-        from pathlib import Path
 
         # Create log filename based on image name
         base_name = Path(config.destination_path).stem

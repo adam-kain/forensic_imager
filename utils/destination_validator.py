@@ -6,14 +6,16 @@ Supports local paths and network shares.
 """
 
 import os
-import stat
-import shutil
 import subprocess
 import logging
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple
+
+from utils.common import bytes_to_human
 
 logger = logging.getLogger(__name__)
+
+_NETWORK_FILESYSTEM_TYPES = {"cifs", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs"}
 
 
 class DestinationValidator:
@@ -38,7 +40,7 @@ class DestinationValidator:
             "free_space": 0,
             "free_space_human": "0 B",
             "required_space": required_bytes,
-            "required_space_human": _bytes_to_human(required_bytes),
+            "required_space_human": bytes_to_human(required_bytes),
             "is_network_share": False,
             "filesystem_type": "unknown"
         }
@@ -73,7 +75,7 @@ class DestinationValidator:
             # Check free space
             free_space = DestinationValidator._get_free_space(path_obj)
             info["free_space"] = free_space
-            info["free_space_human"] = _bytes_to_human(free_space)
+            info["free_space_human"] = bytes_to_human(free_space)
 
             if free_space < required_bytes:
                 return False, (
@@ -82,11 +84,11 @@ class DestinationValidator:
                     f"Available: {info['free_space_human']}"
                 ), info
 
-            # Detect filesystem type
-            info["filesystem_type"] = DestinationValidator._get_filesystem_type(path_obj)
-
-            # Check if it's a network share
-            info["is_network_share"] = DestinationValidator._is_network_share(path_obj)
+            # Filesystem type and network-share detection both come from the
+            # same `df -T` output, so query it once instead of twice.
+            fs_type = DestinationValidator._get_filesystem_type(path_obj)
+            info["filesystem_type"] = fs_type
+            info["is_network_share"] = fs_type.lower() in _NETWORK_FILESYSTEM_TYPES
 
             # Write a test file to ensure actual writability
             test_file = path_obj / ".forensic_imager_test"
@@ -108,7 +110,7 @@ class DestinationValidator:
         """Check if a directory is writable."""
         try:
             return os.access(str(path), os.W_OK)
-        except Exception:
+        except OSError:
             return False
 
     @staticmethod
@@ -117,12 +119,12 @@ class DestinationValidator:
         try:
             statvfs = os.statvfs(str(path))
             return statvfs.f_frsize * statvfs.f_bavail
-        except Exception:
+        except OSError:
             return 0
 
     @staticmethod
     def _get_filesystem_type(path: Path) -> str:
-        """Detect the filesystem type of a path."""
+        """Detect the filesystem type of a path via `df -T`."""
         try:
             result = subprocess.run(
                 ["df", "-T", str(path)],
@@ -134,42 +136,7 @@ class DestinationValidator:
                     parts = lines[1].split()
                     if len(parts) >= 2:
                         return parts[1]
-        except Exception:
+        except (subprocess.TimeoutExpired, OSError):
             pass
         return "unknown"
 
-    @staticmethod
-    def _is_network_share(path: Path) -> bool:
-        """Check if path is on a network filesystem."""
-        try:
-            result = subprocess.run(
-                ["df", "-T", str(path)],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")
-                if len(lines) >= 2:
-                    parts = lines[1].split()
-                    if len(parts) >= 1:
-                        fs_type = parts[1] if len(parts) >= 2 else ""
-                        network_types = {"cifs", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs"}
-                        return fs_type.lower() in network_types
-        except Exception:
-            pass
-        return False
-
-
-def _bytes_to_human(size_bytes: int) -> str:
-    """Convert bytes to human-readable format."""
-    if size_bytes == 0:
-        return "0 B"
-
-    units = ["B", "KB", "MB", "GB", "TB", "PB"]
-    unit_index = 0
-    size = float(size_bytes)
-
-    while size >= 1024.0 and unit_index < len(units) - 1:
-        size /= 1024.0
-        unit_index += 1
-
-    return f"{size:.2f} {units[unit_index]}"

@@ -1,219 +1,266 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # =============================================================================
-# Forensic Storage Imager - Installation Script
+# Forensic Storage Imager — Web-only installation script
 # =============================================================================
-# This script sets up the Forensic Storage Imager with proper Python
-# virtual environment handling for modern Linux distributions.
-#
 # Usage:
 #   chmod +x install.sh
 #   ./install.sh
 # =============================================================================
 
-set -e
+set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="forensic_imager"
 VENV_DIR="${SCRIPT_DIR}/.venv"
+LAUNCHER="${SCRIPT_DIR}/launch.sh"
+SERVICE_MANAGER="${SCRIPT_DIR}/manage_service.sh"
 DESKTOP_FILE="${HOME}/.local/share/applications/forensic-imager.desktop"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-print_header() {
-    echo -e "${BLUE}"
-    echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║         Forensic Storage Imager - Installation               ║"
-    echo "╚══════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-}
-
-print_success() {
-    echo -e "${GREEN}✓${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}✗${NC} $1"
-}
-
-print_info() {
-    echo -e "${YELLOW}ℹ${NC} $1"
-}
-
-print_warning() {
-    echo -e "${YELLOW}⚠${NC} $1"
-}
+info() { printf '[INFO] %s\n' "$*"; }
+success() { printf '[OK]   %s\n' "$*"; }
+warning() { printf '[WARN] %s\n' "$*"; }
+error() { printf '[ERROR] %s\n' "$*" >&2; }
 
 check_python() {
-    print_info "Checking Python installation..."
-
-    if command -v python3 &> /dev/null; then
-        PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
-        print_success "Found Python ${PYTHON_VERSION}"
-
-        # Check version >= 3.8
-        PYTHON_MAJOR=$(echo "$PYTHON_VERSION" | cut -d. -f1)
-        PYTHON_MINOR=$(echo "$PYTHON_VERSION" | cut -d. -f2)
-
-        if [ "$PYTHON_MAJOR" -lt 3 ] || ([ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -lt 8 ]); then
-            print_error "Python 3.8 or higher is required."
-            exit 1
-        fi
-    else
-        print_error "Python 3 is not installed."
-        print_info "Install with: sudo apt install python3 python3-venv python3-pip"
+    if ! command -v python3 >/dev/null 2>&1; then
+        error 'Python 3 is required. Install python3, python3-venv and python3-pip first.'
         exit 1
     fi
+    if ! python3 -m venv --help >/dev/null 2>&1; then
+        error 'python3-venv is required. Install it with: sudo apt install python3-venv'
+        exit 1
+    fi
+    success "Using $(python3 --version)"
 }
 
-check_system_deps() {
-    print_info "Checking system dependencies..."
-
-    MISSING_DEPS=()
-
-    if ! python3 -m venv --help &> /dev/null; then
-        MISSING_DEPS+=("python3-venv")
-    fi
-
-    if ! command -v ewfacquire &> /dev/null; then
-        print_info "ewfacquire not found. E01 format support will be limited."
-        print_info "Install with: sudo apt install libewf-tools     # Debian/Ubuntu"
-        print_info "             sudo dnf install ewf-tools         # Fedora/RHEL"
-        print_info "             sudo pacman -S libewf              # Arch Linux"
+check_system_tools() {
+    if command -v ewfacquire >/dev/null 2>&1; then
+        success 'ewfacquire found (E01 imaging available)'
     else
-        print_success "ewfacquire found"
+        warning 'ewfacquire not found; install ewf-tools/libewf-tools for E01 imaging.'
     fi
-
-    if [ ${#MISSING_DEPS[@]} -ne 0 ]; then
-        print_error "Missing system packages: ${MISSING_DEPS[*]}"
-        print_info "Install with: sudo apt install ${MISSING_DEPS[*]}"
-        exit 1
+    if command -v iscsiadm >/dev/null 2>&1; then
+        success 'iscsiadm found (iSCSI available)'
+    else
+        warning 'iscsiadm not found; install open-iscsi for iSCSI support.'
     fi
-
-    print_success "System dependencies OK"
+    if command -v cryptsetup >/dev/null 2>&1; then
+        success 'cryptsetup found (authorized BitLocker unlock available when bitlk support is present)'
+    else
+        warning 'cryptsetup not found; install cryptsetup for authorized BitLocker password/recovery-key unlock.'
+    fi
 }
 
 create_venv() {
-    print_info "Creating Python virtual environment..."
-
     if [ -d "$VENV_DIR" ]; then
-        print_info "Virtual environment already exists. Removing old environment..."
+        info 'Replacing existing virtual environment to apply current dependencies.'
         rm -rf "$VENV_DIR"
     fi
-
     python3 -m venv "$VENV_DIR"
-    print_success "Virtual environment created at ${VENV_DIR}"
-}
-
-install_packages() {
-    print_info "Installing Python packages..."
-
-    VENV_PIP="${VENV_DIR}/bin/pip"
-
-    # Upgrade pip first
-    "$VENV_PIP" install --upgrade pip wheel setuptools
-
-    # Install requirements
-    if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
-        "$VENV_PIP" install -r "${SCRIPT_DIR}/requirements.txt"
-    fi
-
-    print_success "Python packages installed"
+    "$VENV_DIR/bin/pip" install --upgrade pip setuptools wheel
+    "$VENV_DIR/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt"
+    success "Web runtime installed in ${VENV_DIR}"
 }
 
 create_launcher() {
-    print_info "Creating launcher script..."
-
-    LAUNCHER="${SCRIPT_DIR}/launch.sh"
-    cat > "$LAUNCHER" << 'EOF'
-#!/bin/bash
-# Forensic Storage Imager Launcher
-# Automatically activates the virtual environment and runs the tool
+    cat > "$LAUNCHER" <<'LAUNCHER_EOF'
+#!/usr/bin/env bash
+# Generated by install.sh. Starts the web-only Forensic Storage Imager.
+set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 
-if [ ! -d "$VENV_DIR" ]; then
-    echo "Error: Virtual environment not found."
-    echo "Please run ./install.sh first."
+if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    echo 'Virtual environment not found. Run ./install.sh first.' >&2
     exit 1
 fi
 
-# Check if running as root
-if [ "$EUID" -ne 0 ]; then
-    echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║  WARNING: Forensic Imager requires root privileges.          ║"
-    echo "║  Re-launching with sudo...                                   ║"
-    echo "╚══════════════════════════════════════════════════════════════╝"
+if [ "${EUID}" -ne 0 ]; then
     exec sudo "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/forensic_imager.py" "$@"
-else
-    "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/forensic_imager.py" "$@"
 fi
-EOF
+exec "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/forensic_imager.py" "$@"
+LAUNCHER_EOF
+    chmod 0755 "$LAUNCHER"
+    success "Web launcher created: ${LAUNCHER}"
+}
 
-    chmod +x "$LAUNCHER"
-    print_success "Launcher created: ${LAUNCHER}"
+create_service_manager() {
+    cat > "$SERVICE_MANAGER" <<'SERVICE_MANAGER_EOF'
+#!/usr/bin/env bash
+# Generated by install.sh. Manages the headless systemd service.
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAUNCHER="${SCRIPT_DIR}/launch.sh"
+SERVICE_NAME="forensic-imager.service"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}"
+
+info() { printf '[INFO] %s\n' "$*"; }
+success() { printf '[OK]   %s\n' "$*"; }
+error() { printf '[ERROR] %s\n' "$*" >&2; }
+
+usage() {
+    cat <<EOF
+Usage: sudo ./manage_service.sh <command> [options]
+
+Commands:
+  install [--host ADDRESS] [--port PORT]  Install, enable and start the headless service.
+  uninstall                              Stop, disable and remove the service.
+  status                                 Show service status.
+  restart                                Restart the service.
+  logs                                   Follow the service journal (Ctrl+C to stop).
+
+Defaults for install: --host 0.0.0.0 --port 8080
+EOF
+}
+
+require_root_and_systemd() {
+    if [ "${EUID}" -ne 0 ]; then
+        error 'Run this command with sudo.'
+        exit 1
+    fi
+    if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --version >/dev/null 2>&1; then
+        error 'systemd/systemctl is required to manage the boot service.'
+        exit 1
+    fi
+}
+
+validate_host() {
+    [[ "$1" =~ ^[a-zA-Z0-9.:-]+$ ]] || { error 'Invalid bind address.'; exit 1; }
+}
+
+validate_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || {
+        error 'Port must be a number between 1 and 65535.'
+        exit 1
+    }
+}
+
+install_service() {
+    local host="0.0.0.0"
+    local port="8080"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --host) [ "$#" -ge 2 ] || { error '--host needs an address.'; exit 1; }; host="$2"; shift 2 ;;
+            --port) [ "$#" -ge 2 ] || { error '--port needs a port number.'; exit 1; }; port="$2"; shift 2 ;;
+            *) error "Unknown install option: $1"; usage; exit 1 ;;
+        esac
+    done
+    validate_host "$host"
+    validate_port "$port"
+    [ -x "$LAUNCHER" ] || { error 'launch.sh is missing. Run ./install.sh first.'; exit 1; }
+
+    local unit_tmp
+    unit_tmp="$(mktemp)"
+    trap 'rm -f "$unit_tmp"' RETURN
+    cat > "$unit_tmp" <<EOF
+[Unit]
+Description=Forensic Storage Imager (headless web service)
+Documentation=file://${SCRIPT_DIR}/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${SCRIPT_DIR}
+ExecStart=/usr/bin/env bash "${LAUNCHER}" --no-browser --host ${host} --port ${port}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install -m 0644 "$unit_tmp" "$SERVICE_FILE"
+    systemctl daemon-reload
+    systemctl enable --now "$SERVICE_NAME"
+    systemctl restart "$SERVICE_NAME"
+    success "Headless service enabled and started: ${SERVICE_NAME}"
+    info "Web UI: http://${host}:${port}"
+    if [ "$host" = "0.0.0.0" ] || [ "$host" = "::" ]; then
+        info 'The UI is network-accessible. Use only on trusted networks or a protected management network.'
+    fi
+}
+
+uninstall_service() {
+    if systemctl list-unit-files "$SERVICE_NAME" --no-legend 2>/dev/null | grep -q "^${SERVICE_NAME}" || [ -e "$SERVICE_FILE" ]; then
+        systemctl disable --now "$SERVICE_NAME" || true
+        rm -f "$SERVICE_FILE"
+        systemctl daemon-reload
+        systemctl reset-failed "$SERVICE_NAME" || true
+        success "Service removed: ${SERVICE_NAME}"
+    else
+        info "Service is not installed: ${SERVICE_NAME}"
+    fi
+}
+
+main() {
+    local command="${1:-}"
+    case "$command" in
+        install) shift; require_root_and_systemd; install_service "$@" ;;
+        uninstall) require_root_and_systemd; uninstall_service ;;
+        status) require_root_and_systemd; systemctl status "$SERVICE_NAME" --no-pager ;;
+        restart) require_root_and_systemd; systemctl restart "$SERVICE_NAME"; success 'Service restarted.' ;;
+        logs) require_root_and_systemd; journalctl -u "$SERVICE_NAME" -f --no-pager ;;
+        -h|--help|help|'') usage ;;
+        *) error "Unknown command: $command"; usage; exit 1 ;;
+    esac
+}
+
+main "$@"
+SERVICE_MANAGER_EOF
+    chmod 0755 "$SERVICE_MANAGER"
+    success "System service manager created: ${SERVICE_MANAGER}"
 }
 
 create_desktop_entry() {
-    print_info "Creating desktop entry..."
-
     mkdir -p "$(dirname "$DESKTOP_FILE")"
-
-    cat > "$DESKTOP_FILE" << EOF
+    cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Name=Forensic Storage Imager
-Comment=Physical acquisition tool for storage media
-Exec=${SCRIPT_DIR}/launch.sh
+Comment=Web interface for forensic storage acquisition
+Exec=${LAUNCHER}
 Type=Application
-Terminal=false
+Terminal=true
 Categories=System;Security;
 Keywords=forensic;imaging;dd;e01;evidence;
 EOF
-
-    print_success "Desktop entry created"
-    print_info "You can find it in your application menu under 'Forensic Storage Imager'"
+    success "Desktop entry created: ${DESKTOP_FILE}"
 }
 
-print_summary() {
-    echo -e "${GREEN}"
-    echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║              Installation Complete!                          ║"
-    echo "╚══════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-    echo ""
-    echo "Usage:"
-    echo "  cd ${SCRIPT_DIR}"
-    echo "  ./launch.sh"
-    echo ""
-    echo "Or directly:"
-    echo "  sudo ${VENV_DIR}/bin/python ${SCRIPT_DIR}/forensic_imager.py"
-    echo ""
-    echo "To uninstall:"
-    echo "  rm -rf ${SCRIPT_DIR}"
-    echo "  rm ${DESKTOP_FILE}"
-    echo ""
+main() {
+    info 'Installing Forensic Storage Imager (web-only edition)'
+    if [ "${EUID}" -eq 0 ]; then
+        warning 'Installer is running as root; the virtual environment will be root-owned.'
+    fi
+    check_python
+    check_system_tools
+    create_venv
+    create_launcher
+    create_service_manager
+    create_desktop_entry
+
+    cat <<EOF
+
+Installation complete.
+
+Start the web interface:
+  ${LAUNCHER}
+
+Useful options:
+  ${LAUNCHER} --port 9090
+  ${LAUNCHER} --no-browser
+  ${LAUNCHER} --host 127.0.0.1
+
+Install a headless boot service (requires sudo):
+  sudo ${SERVICE_MANAGER} install
+Remove the headless boot service:
+  sudo ${SERVICE_MANAGER} uninstall
+
+The launcher and service manager are generated by this installer. They are convenience wrappers for
+activating the virtual environment and requesting root privileges.
+EOF
 }
 
-# =============================================================================
-# Main
-# =============================================================================
-
-print_header
-
-if [ "$EUID" -eq 0 ]; then
-    print_warning "Running as root. Installation will proceed."
-    print_info "The tool itself requires root, but the venv will be owned by root."
-fi
-
-check_python
-check_system_deps
-create_venv
-install_packages
-create_launcher
-create_desktop_entry
-print_summary
+main "$@"

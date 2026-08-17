@@ -1,150 +1,141 @@
 # Forensic Storage Imager
 
-A professional Linux tool for physical acquisition (bitstream imaging) of storage media.
-Supports DD (Raw) and E01 (Expert Witness Format) with forensic-grade verification.
-Features iSCSI connectivity for remote device imaging and concurrent multi-device acquisition.
+Forensic Storage Imager is a Linux-based, browser-operated tool for physical bitstream acquisition of local and iSCSI storage devices. It creates **DD (raw)** and **E01 (Expert Witness)** images, calculates hashes, validates target paths, and provides a shared web interface for concurrent operators.
+
+> The project runs exclusively through its browser-based web interface.
 
 ## Features
 
-- **Automatic Drive Detection**: Scans for physical storage devices every 5 seconds
-- **iSCSI Support**: Connect to remote iSCSI targets with CHAP authentication
-- **Multiple Image Formats**: DD (Raw) and E01 (Expert Witness)
-- **Concurrent Imaging**: Run multiple imaging jobs simultaneously
-- **Forensic Standards**: Read-only source access, MD5 + SHA-256 hashing
-- **Live Progress Tracking**: Speed, ETA, percentage completion per job
-- **Network Share Support**: Validates SMB/CIFS/NFS destinations
-- **Modern GUI**: Dark-themed PySide6 interface with real-time logging
-- **Comprehensive Logging**: All activities logged to file and GUI console
+| Area | Capability |
+|---|---|
+| Acquisition | DD and E01 imaging with configurable compression and segment size |
+| Integrity | MD5 and SHA-256 hashing, image activity logs, and destination validation |
+| Device access | Automatic local-device discovery and iSCSI discovery, login, logout, and cleanup |
+| Collaboration | Shared job and iSCSI state with live browser updates for connected users |
+| Destinations | Network-capable directory browser with safe folder creation, rename, and empty-folder deletion |
+| Operations | Live job progress, logs, cancellation, automatic image naming, and automatic job refresh |
+| BitLocker | Detection, authorized password/recovery-key unlock, read-only decrypted mapper, and automatic mapper closure |
+| Boot service | Optional headless systemd service with install, status, log, restart, and removal commands |
 
 ## Requirements
 
-- Python 3.8+
-- PySide6
-- psutil
-- `ewfacquire` (for E01 format)
-- `open-iscsi` (for iSCSI support: `apt install open-iscsi`)
-- Root privileges (`sudo`)
+The web runtime needs Python 3.8 or later and the package listed in `requirements.txt`.
+
+| Component | Purpose | Installation example on Debian/Ubuntu |
+|---|---|---|
+| `python3`, `python3-venv` | Web runtime and isolated environment | `sudo apt install python3 python3-venv` |
+| `ewfacquire` | E01 acquisition | `sudo apt install ewf-tools` or `libewf-tools` |
+| `iscsiadm` | iSCSI discovery and sessions | `sudo apt install open-iscsi` |
+| `cryptsetup` | Authorized BitLocker unlock with the `bitlk` backend | `sudo apt install cryptsetup` |
+
+Root privileges are required for direct block-device access and iSCSI management.
 
 ## Installation
 
-### Option 1: Using a Virtual Environment (Recommended)
+Run the installer from the project directory:
 
 ```bash
-# 1. Navigate to the project directory
-cd forensic_imager
-
-# 2. Create a virtual environment
-python3 -m venv venv
-
-# 3. Activate the virtual environment
-source venv/bin/activate
-
-# 4. Install Python dependencies
-pip install -r requirements.txt
-
-# 5. Install ewfacquire (system package, for E01 support)
-sudo apt update
-sudo apt install ewf-tools open-iscsi
-
-# 6. Run the tool (must use sudo for root privileges)
-sudo ./venv/bin/python forensic_imager.py
-```
-
-### Option 2: Using pipx
-
-```bash
-# Install pipx if not already installed
-sudo apt install pipx
-
-# Install dependencies via pipx (creates isolated environment)
-pipx install PySide6
-pipx install psutil
-
-# Or use the setup script
 chmod +x install.sh
 ./install.sh
 ```
 
-### Option 3: System-wide (Not Recommended)
+The installer creates a `.venv` environment, installs the web requirements, generates `launch.sh` and `manage_service.sh`, and creates a desktop entry. The generated launcher and service manager are intentionally **not tracked as separate project source files** because `install.sh` recreates them on each installation.
+
+## Start the Web Interface
 
 ```bash
-# Install system packages
-sudo apt install python3-pyside6 python3-psutil libewf-tools
-
-# Run directly
-sudo python3 forensic_imager.py
+./launch.sh
 ```
 
-## Quick Start
+The launcher requests root privileges when required and opens the local browser interface. Other common start modes are:
 
 ```bash
-cd forensic_imager
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-sudo ./venv/bin/python forensic_imager.py
+./launch.sh --port 9090
+./launch.sh --no-browser
+./launch.sh --host 127.0.0.1
+```
+
+When using `--no-browser`, open the displayed URL from an authorized browser. A network client can select destinations mounted on the imager system below `/mnt`, `/media`, or `/home`.
+
+## Headless Startup Service
+
+For an imager that should start automatically after every system boot, first run `./install.sh` and then install the optional local service. It runs the same web application as root, without opening a browser, because block-device access and iSCSI management require those privileges.
+
+```bash
+sudo ./manage_service.sh install
+```
+
+By default, the interface listens on all network interfaces at port `8080`. On a shared or untrusted network, bind it only to the local machine or to a protected management address instead.
+
+```bash
+sudo ./manage_service.sh install --host 127.0.0.1 --port 8080
+sudo ./manage_service.sh install --host 192.0.2.10 --port 9090
+```
+
+The service starts immediately, restarts after an unexpected failure, and is enabled for future boots. Use the following commands to operate it without opening a desktop session.
+
+```bash
+sudo ./manage_service.sh status
+sudo ./manage_service.sh restart
+sudo ./manage_service.sh logs
+```
+
+To stop it permanently and remove its system startup entry, run the following command. This only removes the service registration; it does not delete the imager project, virtual environment, images, or logs.
+
+```bash
+sudo ./manage_service.sh uninstall
 ```
 
 ## Usage
 
-### Local Drive Imaging
+### Create an Imaging Job
 
-1. Launch the application with root privileges
-2. Select a local drive from the "New Job" tab
-3. Choose output format (DD or E01)
-4. Specify destination path
-5. Click "Start Imaging"
+1. Open **New Job** and choose a local or iSCSI source device.
+2. Select a validated destination directory through **Browse** or enter a mounted path.
+3. Leave **Image Name** empty to generate `YYYY_MM_DD_<device-name>` automatically, or enter a custom name.
+4. Configure the image if needed. New jobs default to **E01**, **Best** compression, and **8192 MiB** segment size.
+5. Create or start the job and monitor it under **Active Jobs**.
 
-### iSCSI Device Imaging
+### Work with iSCSI
 
-1. Go to the "iSCSI" tab
-2. Enter target portal IP and IQN
-3. Configure CHAP authentication if required (username/password)
-4. Click "Discover Targets" to list available targets
-5. Select a target and click "Login"
-6. Once connected, the iSCSI device appears in the "New Job" tab
-7. Proceed with imaging as with local drives
+1. Open **iSCSI Discovery** and supply the portal address.
+2. Run discovery, choose a target, and log in with CHAP credentials where applicable.
+3. The connected device appears in **New Job** after device detection refreshes.
+4. Log out or use cleanup after imaging is complete.
 
-### Concurrent Imaging
+## Project Layout
 
-- Add multiple imaging jobs from the "New Job" tab
-- Each job runs independently with its own progress tracking
-- Monitor all active jobs in the "Active Jobs" tab
-- Jobs can be started/stopped individually
-
-## Architecture
-
-```
+```text
 forensic_imager/
-├── forensic_imager.py          # Main entry point
-├── requirements.txt            # Python dependencies
-├── install.sh                  # Automated installation script
-├── README.md                   # Documentation
+├── forensic_imager.py          # Web-only entry point
+├── install.sh                  # Installer; generates launch.sh and manage_service.sh
+├── requirements.txt            # Web runtime dependencies
 ├── core/
-│   ├── drive_detector.py       # Physical/iSCSI drive detection with portal IP tracking
-│   ├── imaging_engine.py       # DD and E01 imaging with hashing and progress
-│   ├── iscsi_manager.py        # iSCSI discovery, login, CHAP authentication
-│   └── job_manager.py          # Concurrent job management and tracking
-├── gui/
-│   └── main_window.py          # PySide6 main interface with multi-tab design
-└── utils/
-    ├── destination_validator.py # Destination path validation
-    └── logger.py               # File and GUI logging
+│   ├── drive_detector.py       # Background device and iSCSI drive discovery
+│   ├── imaging_engine.py       # DD/E01 acquisition, progress, and hashing
+│   ├── iscsi_manager.py        # iSCSI management
+│   └── job_manager.py          # Concurrent job lifecycle and events
+├── utils/
+│   ├── common.py               # Shared utilities
+│   ├── destination_validator.py# Destination validation
+│   ├── events.py               # Thread-safe web runtime events
+│   └── logger.py               # Imaging and activity logging
+├── web/
+│   ├── app.py                  # Flask API and server-sent events
+│   ├── static/                 # Browser interface assets
+│   └── templates/              # Web templates
+└── tests/                      # Regression tests
 ```
 
 ## Security Notes
 
-- The tool requires root privileges to access block devices
-- Source drives are opened in read-only binary mode (`rb`)
-- All operations are logged to `/var/log/forensic-imager.log`
-- Hash verification files (.md5, .sha256) are generated alongside images
-- CHAP passwords are handled securely and never logged in plain text
-- iSCSI sessions are properly tracked and can be cleanly disconnected
-
-## Bug Fixes (Recent)
-
-- **Portal/IP Column**: Fixed display of iSCSI portal IP addresses in the New Job tab
-- **CHAP Password Update**: Fixed password synchronization when switching between multiple iSCSI targets
+- Run the service only on trusted networks or behind appropriate network controls.
+- Source devices are opened read-only by the DD acquisition path.
+- The directory browser is restricted to configured host paths below `/mnt`, `/media`, and `/home`.
+- Folder deletion in the directory browser requires confirmation and works only for empty folders.
+- CHAP credentials are not written to activity logs.
+- The optional boot service runs with the privileges required for block-device acquisition. Bind it only to a trusted or otherwise protected management network.
+- `manage_service.sh uninstall` removes only the systemd registration and does not delete evidence images or project data.
 
 ## License
 

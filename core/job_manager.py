@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
 from typing import Dict, List, Optional, Callable
-from PySide6.QtCore import QObject, Signal
 
+from utils.events import Event
 from core.imaging_engine import DDImager, E01Imager, ImagingConfig, ImagingProgress
 
 logger = logging.getLogger(__name__)
@@ -52,17 +52,15 @@ class ImagingJob:
         return 0.0
 
 
-class JobManager(QObject):
-    """Manages multiple concurrent imaging jobs."""
+class JobManager:
+    """Manages concurrent imaging jobs for the web-only runtime."""
 
-    job_started = Signal(str)      # job_id
-    job_progress = Signal(str, ImagingProgress)  # job_id, progress
-    job_log = Signal(str, str)     # job_id, message
-    job_finished = Signal(str)     # job_id
-    job_list_changed = Signal()    # emitted when job list changes
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self):
+        self.job_started = Event()      # job_id
+        self.job_progress = Event()     # job_id, ImagingProgress
+        self.job_log = Event()          # job_id, message
+        self.job_finished = Event()     # job_id
+        self.job_list_changed = Event() # list mutations/status transitions
         self._jobs: Dict[str, ImagingJob] = {}
         self._lock = threading.Lock()
         self._next_id = 1
@@ -101,16 +99,12 @@ class JobManager(QObject):
         else:
             imager = E01Imager(job.config)
 
-        # Connect signals
-        imager.progress_updated.connect(
-            lambda p: self._on_progress(job_id, p)
-        )
-        imager.log_message.connect(
-            lambda m: self._on_log(job_id, m)
-        )
-        imager.finished.connect(
-            lambda: self._on_finished(job_id, imager)
-        )
+        # Standard-library events execute callbacks in the worker thread.
+        # This is sufficient for the Flask/SSE web runtime and needs no
+        # additional event loop.
+        imager.progress_updated.connect(lambda p: self._on_progress(job_id, p))
+        imager.log_message.connect(lambda m: self._on_log(job_id, m))
+        imager.finished.connect(lambda: self._on_finished(job_id, imager))
 
         job.thread = imager
 
@@ -171,10 +165,18 @@ class JobManager(QObject):
 
     def _on_log(self, job_id: str, message: str):
         job = self._get_job(job_id)
-        if job:
+        if not job:
+            return
+
+        # A process may emit multiple lines in a single signal. Store and
+        # broadcast each line separately so every visual entry begins with its
+        # own timestamp and the web client can append it without reformatting.
+        lines = str(message).splitlines() or ['']
+        for line in lines:
             timestamp = datetime.now().strftime("%H:%M:%S")
-            job.log_messages.append(f"[{timestamp}] {message}")
-            self.job_log.emit(job_id, message)
+            formatted_line = f"[{timestamp}] {line}"
+            job.log_messages.append(formatted_line)
+            self.job_log.emit(job_id, formatted_line)
 
     def _on_finished(self, job_id: str, imager):
         job = self._get_job(job_id)
